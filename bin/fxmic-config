@@ -1,0 +1,1375 @@
+#!/usr/bin/python3
+"""fxmic-config: a local web editor for the Teenage Engineering EP-2350 Mic FX effect presets (config.json).
+
+Run `fxmic-config`, edit in the browser, click "Save to mic". Every save first copies the mic's current config.json
+into ~/.local/share/fxmic/backups/<time>/, writes the new file, unmounts the disk on the Mac, tells the mic over its
+USB serial prompt to re-read it (the same examine_drive(True) its /rom/main.py runs on eject), then mounts it again.
+fxmic-ptt (push-to-talk) is paused while talking to the mic or writing (on 2026-12-10 the mic dropped off USB
+mid-save and the disk's file table got damaged; the cause may have been the mic's own random restarts on heavy presets).
+"Try on mic" sends one slot straight into the mic's memory (no disk write) so you can hear it before saving.
+
+Only presets that differ from factory are written; slots you leave alone keep the mic's built-in sound.
+Effect/param names below were read from the mic itself (fx.list_preset) on firmware 1.0.9.
+"""
+import json, math, os, shutil, signal, subprocess, sys, time, webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+DISK = os.environ.get("FXMIC_DISK", "/Volumes/FX MIC DISK")
+CONFIG = os.path.join(DISK, "config.json")
+
+def du(*args, t=30):
+    """diskutil with a time limit: on 2026-12-11 macOS's disk service hung and every call sat there for good."""
+    try:
+        return subprocess.run(["diskutil", *args], capture_output=True, text=True, timeout=t)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(args, 1, "", "the Mac's disk service didn't answer")
+
+def locate():
+    """Find the mic's disk by the device name it reports, not its volume name: when the mic
+    reformats its flash (it did on 2026-12-10 after a restart) the volume name goes blank."""
+    global DISK, CONFIG
+    if "FXMIC_DISK" in os.environ:
+        return
+    for n in os.listdir("/Volumes"):
+        v = os.path.join("/Volumes", n)
+        info = du("info", v, t=3).stdout   # a volume that doesn't answer is skipped, so nothing below touches it
+        if "EP-2350 DRIVE" in info:
+            DISK, CONFIG = v, os.path.join(v, "config.json")
+            return
+    DISK = "/Volumes/FX MIC DISK"
+    CONFIG = os.path.join(DISK, "config.json")
+BACKUPS = os.environ.get("FXMIC_BACKUPS", os.path.expanduser("~/.local/share/fxmic/backups"))
+NO_EJECT = os.environ.get("FXMIC_NO_EJECT") == "1"   # for testing against a folder instead of the mic
+
+# effect -> [(param, min, max)]; ranges from the TE guide, names as the mic reports them
+EFFECTS = {
+    "DIST":     [("amount", 0, 40), ("highpass-cutoff", 0, 1), ("lowpass-cutoff", 0, 1), ("mix", 0, 1)],
+    "DELAY":    [("time", 0, 1.1), ("lowpass-cutoff", 0, 1), ("highpass-cutoff", 0, 1), ("wet-level", 0, 1),
+                 ("dry-level", 0, 1), ("echo", 0, 1), ("cross-feed", 0, 1), ("balance", 0, 1)],
+    "REVERB":   [("dry-level", 0, 1), ("wet-level", 0, 1), ("time", 0, 1), ("spring-mix", 0, 1), ("highpass-cutoff", 0, 1)],
+    "HARMONY":  [("dry-level", 0, 1), ("pitch", 0.5, 2)],
+    "SSB":      [("frequency", -20000, 20000)],
+    "RING":     [("frequency", 0, 20000), ("mix", 0, 1)],
+    "LOWPASS":  [("cutoff", 0, 1), ("Q", 0, 1)],
+    "EQUALIZER": [("cutoff", 0, 1), ("Q", 0, 1), ("gain", -1, 1)],   # in the mic's readme and fx.list_loaded, missing from the TE guide
+    "HIGHPASS": [("cutoff", 0, 1), ("Q", 0, 1)],
+    "SAMPLE":   [("speed", 0, 4), ("pitch", -24, 24), ("level", 0, 1), ("balance", 0, 1)],
+    "NONE":     [("nothing", -1000, 1000)],
+}
+ONCE = {"DELAY", "REVERB", "HARMONY", "SSB"}   # guide: use once per chain
+SHAPES = ["sine", "square", "sawtooth", "random"]
+
+
+def fx(effect, *vals):
+    return dict({"effect": effect}, **{p: v for (p, _, _), v in zip(EFFECTS[effect], vals)})
+
+SAMPLE = fx("SAMPLE", 1.0, 0.0, 0.5, 0.5)
+# Factory presets as read from the mic (fx.list_preset) on 2026-12-10, before any config.json existed.
+FACTORY = [
+    {"pos": 0, "name": "ECHO", "list": [fx("NONE", 20.0), fx("DELAY", .3, .7, .4, .33, 1, .5, 0, .5), fx("NONE", 1.0), SAMPLE],
+     "handle": {"row": 2, "param": 1, "depth": 1.0}, "shake": {"row": 1, "param": "echo", "depth": 0.5}},
+    {"pos": 1, "name": "SPRING", "list": [fx("NONE", 0.0), fx("DELAY", .25, .7, .4, .3, 1, .5, 0, .5), fx("REVERB", 1, 0, .6, 1, .35), SAMPLE],
+     "handle": {"row": 2, "param": "wet-level", "depth": 0.7}, "shake": {"row": 1, "param": "echo", "depth": 0.5}},
+    {"pos": 2, "name": "PIXIE", "list": [fx("HARMONY", 0, 2), fx("DIST", 10, .2, 1, 1), fx("DELAY", 0, 1, .4, .5, 1, .5, 0, .5),
+                                         fx("REVERB", 1, .1, .6, 1, .35), SAMPLE],
+     "handle": {"row": 3, "param": "wet-level", "depth": 1.0}, "shake": {"row": 0, "param": "dry-level", "depth": 1.0}},
+    {"pos": 3, "name": "ROBOT", "list": [fx("SSB", -300), fx("DELAY", .4, .9, .4, 0, 1, 0, .5, .8), fx("REVERB", 1, 0, .5, 1, 0),
+                                         fx("HIGHPASS", .2, 0), SAMPLE],
+     "handle": {"row": 0, "param": "frequency", "depth": 800.0}, "shake": {"row": 1, "param": "wet-level", "depth": 1.0}},
+]
+
+# ---------- plain-language help shown in the editor ----------
+# effect -> (friendly name, what it does, {param: (label, low end, high end)})
+INFO = {
+    "DIST": ("Grit", "Distortion. Makes the voice rough, crunchy and louder: the main ingredient of monsters, megaphones and radio voices.", {
+        "amount": ("Grit amount", "slight crunch", "fuzzy and harsh"),
+        "highpass-cutoff": ("Cut the boom", "full bass", "thin"),
+        "lowpass-cutoff": ("Grit brightness", "dark, smooth", "bright, fizzy"),
+        "mix": ("Grit vs clean voice", "clean", "all grit")}),
+    "DELAY": ("Echo", "Repeats your voice after a short gap, like shouting in a canyon or a stadium.", {
+        "time": ("Gap between echoes", "quick slap", "long gaps"),
+        "lowpass-cutoff": ("Echo brightness", "muffled", "bright"),
+        "highpass-cutoff": ("Echo thinness", "full", "thin"),
+        "wet-level": ("Echo volume", "silent", "loud"),
+        "dry-level": ("Your voice volume", "silent", "full"),
+        "echo": ("Number of repeats", "one", "many (can run away)"),
+        "cross-feed": ("Left/right bounce", "centred", "ping-pong"),
+        "balance": ("Left / right", "left", "right")}),
+    "REVERB": ("Room", "Puts your voice in a space, from a small room to a huge cave.", {
+        "dry-level": ("Your voice volume", "silent", "full"),
+        "wet-level": ("Room volume", "dry", "drenched"),
+        "time": ("Room size", "small room", "cathedral"),
+        "spring-mix": ("Spring twang", "natural room", "metal spring 'boing'"),
+        "highpass-cutoff": ("Cut room boom", "full", "thin")}),
+    "HARMONY": ("Pitch shift", "Makes your voice higher or lower: giant, monster, chipmunk.", {
+        "dry-level": ("Original voice", "off (only the shifted voice)", "full (both together)"),
+        "pitch": ("Pitch", "0.5 = octave down (giant)", "2.0 = octave up (chipmunk)")}),
+    "SSB": ("Frequency shifter", "Shifts every frequency by the same amount: instantly robotic or alien. 0 = off; try -300 to +300.", {
+        "frequency": ("Shift", "metallic, down", "alien, up")}),
+    "RING": ("Ring modulator", "Mixes your voice with a tone. Low settings (20-200) = sci-fi robot buzz; high = clangy bells.", {
+        "frequency": ("Tone", "robot buzz", "bells and clangs"),
+        "mix": ("Effect vs clean voice", "clean", "all effect")}),
+    "LOWPASS": ("Muffle", "Cuts the highs, like talking through a wall or underwater.", {
+        "cutoff": ("Openness", "underwater", "fully open"),
+        "Q": ("Peak", "smooth", "whistly peak")}),
+    "EQUALIZER": ("Boost", "Turns one range of your voice up or down. Use it to win back volume after cutting: around 0.65 is where words are clearest.", {
+        "cutoff": ("Which range", "deep (bass)", "bright (hiss)"),
+        "Q": ("How narrow", "wide and gentle", "narrow, nasal"),
+        "gain": ("Turn it", "down", "up (louder)")}),
+    "HIGHPASS": ("Thin out", "Cuts the lows: telephone, walkie-talkie, tiny speaker.", {
+        "cutoff": ("Thinness", "full voice", "tiny phone speaker"),
+        "Q": ("Peak", "smooth", "whistly peak")}),
+    "SAMPLE": ("Sample player", "Plays the sound under the grey button through this preset. Keep it in every preset.", {
+        "speed": ("Playback speed", "slow", "fast"),
+        "pitch": ("Sample pitch (semitones)", "lower", "higher"),
+        "level": ("Sample volume", "silent", "loud"),
+        "balance": ("Left / right", "left", "right")}),
+    "NONE": ("Empty slot", "Does nothing. Safe to remove.", {"nothing": ("(unused)", "", "")}),
+}
+MOD_INFO = {
+    "handle": ("Squeeze the handle", "Which dial moves when you squeeze. 'How far' is how much it moves at a full squeeze; negative makes it go down instead."),
+    "shake": ("Shake the mic", "Which dial moves when you shake the mic."),
+    "lfo": ("Auto-wobble", "Moves a dial up and down by itself. Shape: sine = smooth, square = on/off, sawtooth = ramp, random = jittery."),
+}
+# processor cost per sample, measured on the mic with fx.timing() (firmware 1.0.9); compressor + noise gate always run
+BASE_COST = 107
+COST = {"NONE": 1, "DELAY": 150, "REVERB": 166, "HARMONY": 74, "DIST": 106, "RING": 28,
+        "LOWPASS": 35, "HIGHPASS": 35, "EQUALIZER": 61, "SSB": 158, "SAMPLE": 2}
+HEAVY = 560   # PIXIE (608) and ROBOT (621) are the presets that restart the mic; SPRING (425) doesn't
+
+def recipe(name, blurb, chain, handle=None, shake=None, lfo=None):
+    r = {"name": name, "blurb": blurb, "list": chain + [dict(SAMPLE)]}
+    for k, v in (("handle", handle), ("shake", shake), ("lfo", lfo)):
+        if v:
+            r[k] = v
+    return r
+
+RECIPES = [
+    # Cutoff scale confirmed by ear on 2026-12-10 (0.2 = normal voice, 0.35 = slightly thin, 0.5 = thin and much quieter).
+    # Every cut costs volume the mic doesn't give back, so cut gently and use EQUALIZER (+) around 0.65 (~1.8 kHz,
+    # where words are) to win it back. Pitched-down voices also go muddy on a small speaker: keep most of the real voice.
+    # Loudness A/B on the mic (2026-12-10, megaphone): separate HIGHPASS + 80% grit was barely audible; 50% grit, no
+    # HIGHPASS and EQUALIZER at full, wide (Q 0, gain 1) was "loud and clear". A pitch-1 HARMONY doubler added odd echoes.
+    recipe("T-REX", "Big roar you can still understand. Squeeze = rougher roar, shake = more echo.",
+           [fx("HARMONY", .8, .75), fx("DIST", 12, .3, .85, .6), fx("EQUALIZER", .65, .3, .5), fx("REVERB", 1, .2, .6, 0, .35)],
+           {"row": 1, "param": "amount", "depth": 18}, {"row": 3, "param": "wet-level", "depth": .3},
+           {"row": 0, "param": "pitch", "depth": .04, "shape": "random", "speed": 8, "phase": 0}),
+    recipe("MONSTER", "Low, growly creature. Squeeze = angrier.",
+           [fx("HARMONY", .6, .7), fx("DIST", 10, .3, .75, .6), fx("EQUALIZER", .62, .3, .5), fx("REVERB", 1, .15, .5, 0, .35)],
+           {"row": 1, "param": "amount", "depth": 18}, {"row": 3, "param": "wet-level", "depth": .3}),
+    recipe("CHIPMUNK", "Tiny high voice. Squeeze = even higher.",
+           [fx("HARMONY", 0, 1.8), fx("REVERB", 1, .1, .3, 0, .3)], {"row": 0, "param": "pitch", "depth": .2}),
+    recipe("ROBOT", "Buzzy metal robot. Squeeze = higher buzz.",
+           [fx("RING", 50, .8), fx("DELAY", .05, .8, .3, .3, 1, .6, 0, .5), fx("HIGHPASS", .15, 0)],
+           {"row": 0, "param": "frequency", "depth": 150}),
+    recipe("TELEPHONE", "Thin old phone line. Squeeze = worse line.",
+           [fx("DIST", 4, .3, .85, .3), fx("HIGHPASS", .35, .2), fx("LOWPASS", .74, .2), fx("EQUALIZER", .65, 0, 1)],
+           {"row": 0, "param": "amount", "depth": 15}),
+    recipe("WALKIE-TALKIE", "Crackly radio. Squeeze = clearer signal, shake = more crackle.",
+           [fx("DIST", 10, .3, 1, .5), fx("LOWPASS", .72, .2), fx("EQUALIZER", .65, 0, 1)],
+           {"row": 1, "param": "cutoff", "depth": .2}, {"row": 0, "param": "mix", "depth": .5}),
+    recipe("MEGAPHONE", "Loud protest megaphone. Squeeze = harsher.",
+           [fx("DIST", 16, .3, .85, .5), fx("EQUALIZER", .65, 0, 1)], {"row": 0, "param": "amount", "depth": 15}),
+    recipe("CAVE", "Huge echoing cave. Squeeze = deeper into the cave.",
+           [fx("DELAY", .45, .5, .3, .3, 1, .4, .3, .5), fx("REVERB", 1, .6, .95, 0, .25)], {"row": 1, "param": "wet-level", "depth": .4}),
+    recipe("STADIUM", "Sports announcer in a stadium. Squeeze = more echo.",
+           [fx("DELAY", .3, .7, .4, .35, 1, .3, .5, .5), fx("REVERB", 1, .3, .7, 0, .3)], {"row": 0, "param": "wet-level", "depth": .5}),
+    recipe("ALIEN", "Wobbly alien transmission. Squeeze = stranger.",
+           [fx("SSB", 250), fx("REVERB", 1, .25, .6, 0, .3)], {"row": 0, "param": "frequency", "depth": 600}, None,
+           {"row": 0, "param": "frequency", "depth": 150, "shape": "sine", "speed": 3, "phase": 0}),
+    recipe("GHOST", "Floaty, haunted voice. Squeeze = more haunted.",
+           [fx("HARMONY", .4, 1.15), fx("REVERB", 1, .7, 1, 0, .4)], {"row": 1, "param": "wet-level", "depth": .3}, None,
+           {"row": 0, "param": "pitch", "depth": .05, "shape": "sine", "speed": 1.5, "phase": 0}),
+    # Tape: HARMONY at pitch 1 with no dry voice is a pure "tape speed" stage, so the auto-wobble on pitch is wow and
+    # flutter (no doubled voice: pitch 1 + dry voice gave odd echoes on the mic). Narrow but not cut hard, Boost for volume.
+    recipe("MICROCASSETTE", "Old pocket dictaphone tape: muffled, gritty, wobbly. Squeeze = batteries dying (tape slows down), shake = crinkled tape.",
+           [fx("HARMONY", 0, 1), fx("DIST", 4, .35, .8, .3), fx("LOWPASS", .72, .2), fx("EQUALIZER", .65, 0, 1)],
+           {"row": 0, "param": "pitch", "depth": -.12}, {"row": 1, "param": "mix", "depth": .4},
+           {"row": 0, "param": "pitch", "depth": .012, "shape": "sine", "speed": 1.2, "phase": 0}),
+    recipe("UNDERWATER", "Talking under water. Squeeze = come up for air.",
+           [fx("LOWPASS", .5, .3), fx("DELAY", .08, .3, 0, .4, 1, .5, .5, .5), fx("EQUALIZER", .45, 0, .6)], {"row": 0, "param": "cutoff", "depth": .3}, None,
+           {"row": 0, "param": "cutoff", "depth": .05, "shape": "sine", "speed": 1.2, "phase": 0}),
+]
+
+def load_of(preset):
+    return BASE_COST + sum(COST.get(e.get("effect"), 0) for e in preset.get("list", []))
+
+def num(v, what, lo=-math.inf, hi=math.inf):
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+        raise ValueError(f"{what}: not a number")
+    if not lo <= v <= hi:
+        raise ValueError(f"{what}: {v} is outside {lo}..{hi}")
+    return float(v)
+
+def check_mod(mod, chain, what, lfo=False):
+    """handle / shake / lfo block: row must exist, param must belong to that row's effect."""
+    if mod is None:
+        return None
+    out = {}
+    if mod.get("target") == "lfo" and not lfo:
+        out["target"] = "lfo"
+        if mod.get("param") not in ("speed", "depth"):
+            raise ValueError(f"{what}: LFO target param must be speed or depth")
+        out["param"] = mod["param"]
+    else:
+        row = mod.get("row")
+        if not isinstance(row, int) or not 0 <= row < len(chain):
+            raise ValueError(f"{what}: row {row} doesn't exist in this chain")
+        names = [p for p, _, _ in EFFECTS[chain[row]["effect"]]]
+        param = mod.get("param")
+        if not (param in names or (isinstance(param, int) and not isinstance(param, bool) and param >= 0)):
+            raise ValueError(f"{what}: {chain[row]['effect']} has no param {param!r}")
+        out["row"], out["param"] = row, param
+    out["depth"] = num(mod.get("depth"), f"{what} depth", -100000, 100000)
+    if lfo:
+        if mod.get("shape") not in SHAPES:
+            raise ValueError(f"{what}: shape must be one of {SHAPES}")
+        out["shape"] = mod["shape"]
+        out["speed"] = num(mod.get("speed"), f"{what} speed", 0, 1000)
+        out["phase"] = num(mod.get("phase", 0), f"{what} phase", -1000, 1000)
+    return out
+
+def validate(preset):
+    """Return a clean copy of one preset, or raise ValueError. The mic aborts start-up on a non-number."""
+    pos = preset.get("pos")
+    if pos not in range(8):
+        raise ValueError(f"pos {pos!r} must be 0-7 (4-7 = bank B)")
+    chain = preset.get("list")
+    if not isinstance(chain, list) or not 1 <= len(chain) <= 15:
+        raise ValueError(f"preset {pos}: needs 1-15 effects")
+    clean, seen = [], set()
+    for i, e in enumerate(chain):
+        name = e.get("effect")
+        if name not in EFFECTS:
+            raise ValueError(f"preset {pos} row {i}: unknown effect {name!r}")
+        if name in ONCE and name in seen:
+            raise ValueError(f"preset {pos}: {name} can only be used once per chain")
+        seen.add(name)
+        row = {"effect": name}
+        for p, lo, hi in EFFECTS[name]:
+            if p in e:
+                row[p] = num(e[p], f"preset {pos} {name} {p}", lo, hi)
+        if e.get("BUS") in (1, 2):
+            row["BUS"] = e["BUS"]
+        clean.append(row)
+    out = {"pos": pos, "name": str(preset.get("name", ""))[:32], "list": clean}
+    for key in ("handle", "shake", "lfo"):
+        m = check_mod(preset.get(key), clean, f"preset {pos} {key}", lfo=(key == "lfo"))
+        if m is not None:
+            out[key] = m
+    # the sample button only plays through a preset whose "trigger" row points at its SAMPLE row (rom main.py line 171);
+    # without it the button is silent while that effect is on (found 2026-12-10). Always recomputed: rows move.
+    samples = [i for i, e in enumerate(clean) if e["effect"] == "SAMPLE"]
+    if samples:
+        out["trigger"] = {"row": samples[0]}
+    return out
+
+def same(a, b):
+    return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+
+def read_config():
+    if not os.path.exists(CONFIG):
+        return None
+    with open(CONFIG) as f:
+        return json.load(f)
+
+def backup(new=None):
+    """Copy the mic's current config.json (if any) and the one we're about to write into a timestamped folder."""
+    base, n = os.path.join(BACKUPS, time.strftime("%Y%m%d-%H%M%S")), 1
+    d = base
+    while os.path.exists(d):   # never reuse a folder: two saves in one second must not overwrite a backup
+        n += 1
+        d = f"{base}-{n}"
+    os.makedirs(d)
+    if os.path.exists(CONFIG):
+        shutil.copy2(CONFIG, os.path.join(d, "config.json.before"))
+    else:
+        open(os.path.join(d, "NO-config.json-before"), "w").close()
+    if new is not None:
+        with open(os.path.join(d, "config.json.written"), "w") as f:
+            json.dump(new, f, indent=2)
+    if os.path.exists(os.path.join(DISK, "banks.json")):
+        shutil.copy2(os.path.join(DISK, "banks.json"), os.path.join(d, "banks.json.before"))
+    return d
+
+PTT_PLIST = os.path.expanduser("~/Library/LaunchAgents/local.fxmic-ptt.plist")
+
+# Two banks of 4 presets. The mic's engine only has 4 slots, so flipping banks refills them from banks.json.
+# This runs in the namespace of the mic's /rom/main.py (fx_pos, sam_pos, python_callback). It only lives in RAM:
+# fxmic-ptt runs INSTALL each time the mic connects, and eject() runs it after every save.
+BANKS_PY = """# Written by fxmic-config. Orange button: tap = next effect preset (as before),
+# hold ~0.8 s = flip bank A/B (the light blinks once for A, twice for B). Presets are in banks.json.
+import json, time
+try:
+    bank
+except NameError:
+    bank = 0
+bank_held = -1
+
+def bank_load(b):
+    global bank
+    try:
+        f = open('banks.json')
+        d = json.load(f)
+        f.close()
+    except Exception:
+        return False
+    for p in d['AB'[b]]:
+        s = p['pos']
+        fx.preset_mods_disable(s)
+        l = p['list']
+        for j in range(len(l)):
+            fx.preset(s, j, l[j]['effect'])
+            for k in l[j]:
+                if k != 'effect':
+                    fx.preset_param(s, j, k, float(l[j][k]))
+        fx.preset(s, len(l), 'END')
+        for k, fn in (('handle', fx.preset_handle), ('shake', fx.preset_shake), ('lfo', fx.preset_lfo)):
+            m = p.get(k)
+            if m:
+                fn(s, 'row', m['row'])
+                for q in m:
+                    fn(s, q, m[q])
+        if 'trigger' in p:
+            fx.preset_trigger_row(s, p['trigger']['row'])
+    d = None
+    bank = b
+    fx.load_preset(fx_pos)
+    return True
+
+def bank_blink():
+    n = fx_pos if fx_pos >= 0 else 0
+    for i in range(bank + 1):
+        ui.leds(-1, sam_pos)
+        time.sleep_ms(180)
+        ui.leds(n, sam_pos)
+        time.sleep_ms(180)
+    ui.leds(fx_pos, sam_pos)
+
+def bank_cb(msg):
+    # TE's python_callback handles everything except the orange button (message value 2).
+    # Ticks come ~62 times a second; TE's own switch needs the button held 10 ticks, the flip needs 50.
+    global fx_pos, bank_held
+    t = msg >> 16
+    v = msg & 0xFFFF
+    if v == 2 and (t == 1 or t == 2):
+        if t == 1:
+            bank_held = 0 if ui.sw(4) == 0 else -1
+        else:
+            if 10 <= bank_held < 50:
+                fx_pos = fx_pos + 1 if fx_pos < 3 else -1
+                fx.load_preset(fx_pos)
+                ui.leds(fx_pos, sam_pos)
+            bank_held = -1
+        return
+    if t == 3 and bank_held >= 0:
+        bank_held += 1
+        if bank_held == 50 and bank_load(1 - bank):
+            bank_blink()
+    python_callback(msg)
+    if t == 4 and v == 1 and bank:
+        bank_load(1)   # ejecting in Finder reloads config.json (bank A); put bank B back
+
+ui.callback(bank_cb)
+"""
+# one line for the mic's prompt; without banks.py it puts TE's own button handling back
+BANKS_INSTALL = "exec(\"try:\\n exec(open('banks.py').read())\\nexcept OSError:\\n ui.callback(python_callback)\")"
+# after config.json is re-read the slots hold bank A; if the mic was on bank B, refill it
+BANKS_RELOAD = "exec(\"try:\\n if bank: bank_load(1)\\nexcept NameError:\\n pass\")"
+# bank B until the user picks something else
+DEFAULT_B = ("MONSTER", "CHIPMUNK", "CAVE", "ALIEN")
+
+APP_PID = os.path.expanduser("~/.local/share/fxmic/app.pid")   # written by the FX MIC menu bar app
+BANKS_OFF = os.path.expanduser("~/.local/share/fxmic/banks-off")   # exists = the 8-preset feature is switched off
+
+def app_pid():
+    """The running FX MIC app's pid, or None. The name is checked so a stale pid file can't signal another program."""
+    try:
+        pid = int(open(APP_PID).read())
+        name = subprocess.run(["ps", "-p", str(pid), "-o", "comm="], capture_output=True, text=True).stdout
+        return pid if "FX MIC" in name else None
+    except (OSError, ValueError):
+        return None
+
+def ptt(on):
+    """Pause/resume whatever is reading the mic's prompt (the FX MIC app, or the old fxmic-ptt agent)
+    so nothing runs on the mic while files are written."""
+    if NO_EJECT:
+        return
+    pid = app_pid()
+    if pid:   # SIGUSR1 = let go of the prompt, SIGUSR2 = take it back
+        os.kill(pid, signal.SIGUSR2 if on else signal.SIGUSR1)
+        if not on:
+            time.sleep(1)   # it stops its loop on the mic and closes the port
+        return
+    if not os.path.exists(PTT_PLIST):
+        return
+    dom = f"gui/{os.getuid()}"
+    if on:
+        subprocess.run(["launchctl", "bootstrap", dom, PTT_PLIST], capture_output=True)
+    else:
+        subprocess.run(["launchctl", "bootout", f"{dom}/local.fxmic-ptt"], capture_output=True)
+        time.sleep(1)   # its exit handler stops the loop on the mic
+
+def mic_lines(lines, wait=4.0):
+    """Type lines into the mic's MicroPython prompt one at a time (long single lines get rejected) and return the output."""
+    import termios, tty
+    port = next(("/dev/" + n for n in os.listdir("/dev") if n.startswith("cu.usbmodemEP")), None)
+    if not port:
+        raise OSError("the mic's serial port isn't there: is USB-C plugged in?")
+    fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    out = b""
+    def drain():
+        nonlocal out
+        try:
+            while True:
+                out += os.read(fd, 4096)
+        except BlockingIOError:
+            pass
+    try:
+        tty.setraw(fd)
+        os.write(fd, b"\x03\r\n")   # Ctrl-C: make sure the prompt is idle
+        time.sleep(0.3)
+        termios.tcflush(fd, termios.TCIFLUSH)
+        for line in list(lines) + ["print('DO'+'NE')"]:
+            os.write(fd, line.encode() + b"\r\n")
+            time.sleep(0.06)
+            drain()
+        end = time.time() + wait
+        while time.time() < end and b"DONE" not in out:
+            time.sleep(0.05)
+            drain()
+    finally:
+        os.close(fd)
+    text = out.decode(errors="replace")
+    if "DONE" not in text or "Traceback" in text:
+        raise OSError("the mic didn't accept it: " + text.strip()[-160:])
+    return text
+
+def preset_lines(p):
+    """The same fx.* calls the mic's /rom/main.py makes when it reads a preset from config.json."""
+    pos = p["pos"] % 4   # bank B slots play in the same 4 engine slots
+    lines = [f"fx.preset_mods_disable({pos})"]
+    for j, e in enumerate(p["list"]):
+        lines.append(f"fx.preset({pos},{j},{e['effect']!r})")
+        lines += [f"fx.preset_param({pos},{j},{k!r},{float(v)!r})" for k, v in e.items() if k not in ("effect", "BUS")]
+    lines.append(f"fx.preset({pos},{len(p['list'])},'END')")
+    if p.get("trigger"):
+        lines.append(f"fx.preset_trigger_row({pos},{p['trigger']['row']})")
+    for key, fn in (("handle", "preset_handle"), ("shake", "preset_shake"), ("lfo", "preset_lfo")):
+        m = p.get(key)
+        if m:
+            if "row" in m:
+                lines.append(f"fx.{fn}({pos},'row',{m['row']!r})")
+            lines += [f"fx.{fn}({pos},{k!r},{v!r})" for k, v in m.items()]
+    return lines + [f"fx_pos={pos}", "fx.load_preset(fx_pos)", "ui.leds(fx_pos,sam_pos)"]
+
+def try_on_mic(preset):
+    """Put one preset into the mic's memory and switch to it. Nothing is written to the disk."""
+    p = validate(preset)
+    if NO_EJECT:
+        return "test mode: not sent"
+    ptt(False)
+    try:
+        mic_lines(preset_lines(p))
+    finally:
+        ptt(True)
+    return (f"slot {'AB'[p['pos'] // 4]}{p['pos'] % 4 + 1} is playing on the mic now. Not saved yet: a restart brings back the saved version. "
+            "Push-to-talk is back on.")
+
+def eject():
+    """Unmount on the Mac, have the mic re-read config.json, mount again. No restart, no replug."""
+    if NO_EJECT:
+        return "not reloaded (test mode)"
+    for n in os.listdir(DISK):   # macOS leaves ._ files on FAT disks; the mic doesn't need them
+        if n.startswith("._"):
+            os.remove(os.path.join(DISK, n))
+    subprocess.run(["sync"])
+    dev = du("info", DISK).stdout
+    dev = next((l.split(":", 1)[1].strip() for l in dev.splitlines() if "Device Node" in l), None)
+    r = du("unmount", DISK)
+    if r.returncode:
+        return "saved, but the disk wouldn't unmount (" + (r.stderr or r.stdout).strip() + "). Eject it in Finder so the mic loads it."
+    try:
+        mic_lines(["examine_drive(True)", "fx.load_preset(fx_pos)", "ui.leds(fx_pos,sam_pos)", BANKS_INSTALL, BANKS_RELOAD])
+        ok, out = True, ""
+    except OSError as e:
+        ok, out = False, str(e)
+    if dev:
+        du("mount", dev)
+    if not ok:
+        return "saved, but the mic didn't confirm the reload (" + out.strip()[-120:] + "). Unplug and replug USB-C to load it."
+    return "the mic has loaded it."
+
+def write_checked(name, text, check):
+    """Write a file on the mic's disk via a temp file, and only replace the old one if it reads back right."""
+    tmp = os.path.join(DISK, name + ".tmp")
+    with open(tmp, "w") as f:
+        f.write(text)
+    with open(tmp) as f:
+        check(f.read())
+    os.replace(tmp, os.path.join(DISK, name))
+
+def save_banks(clean):
+    """Both banks, fully spelled out (factory included), for banks.py to refill the 4 slots from."""
+    a = [p for p in clean if p["pos"] < 4]
+    b = [dict(p, pos=p["pos"] - 4) for p in clean if p["pos"] >= 4]
+    if len(a) != 4 or len(b) != 4:
+        raise ValueError("expected 4 presets in each bank")
+    write_checked("banks.json", json.dumps({"A": a, "B": b}, separators=(",", ":")), json.loads)
+    write_checked("banks.py", BANKS_PY, lambda t: compile(t, "banks.py", "exec"))
+
+def save(presets):
+    every = [validate(p) for p in presets]
+    clean = [p for p in every if p["pos"] < 4]   # config.json only knows bank A (the mic's startup reads it)
+    old = read_config() or {}
+    # a preset that was in the old file is written even if it's back to factory: the mic only resets
+    # presets missing from config.json on a power cycle, so leaving it out wouldn't undo the change now
+    was = {p.get("pos") for p in old.get("presets", []) if isinstance(p, dict)}
+    changed = [p for p in clean if p["pos"] in was or not same(p, validate(FACTORY[p["pos"]]))]
+    new = {k: v for k, v in old.items() if k != "presets"}   # keep name/samples/anything else already there
+    if changed:
+        new["presets"] = changed
+    d = backup(new if new else None)   # before anything is written: it also copies the old banks.json
+    if len(every) == 8 and not os.path.exists(BANKS_OFF):
+        save_banks(every)
+    if not new:   # nothing differs from factory and nothing else in the file: remove it
+        if os.path.exists(CONFIG):
+            os.remove(CONFIG)
+        return f"all presets are factory, so config.json was removed (backup in {d}); " + eject()
+    tmp = os.path.join(DISK, "config.tmp")
+    with open(tmp, "w") as f:
+        json.dump(new, f, indent=2)
+    with open(tmp) as f:
+        json.load(f)          # never leave a file on the mic that doesn't parse
+    os.replace(tmp, CONFIG)
+    return f"saved {len(changed)} changed preset(s) (backup in {d}); " + eject()
+
+def set_banks(on):
+    """Switch the 8-preset feature. Off: the mic goes back to bank A and TE's own button handling; banks.json
+    (bank B's presets) stays on the disk so switching it on again brings them back."""
+    if on:
+        if os.path.exists(BANKS_OFF):
+            os.remove(BANKS_OFF)
+        save_banks([validate(p) for p in state()["presets"]])
+        return "8 presets are on: tap orange for the next one, hold it for the other bank; " + eject()
+    open(BANKS_OFF, "w").close()
+    try:   # refill the 4 slots with bank A while banks.py is still loaded
+        mic_lines(["exec(\"try:\\n bank_load(0)\\nexcept NameError:\\n pass\")"])
+    except OSError:
+        pass
+    f = os.path.join(DISK, "banks.py")
+    if os.path.exists(f):
+        os.remove(f)
+    return "back to 4 presets (bank B is kept for later); " + eject()
+
+def state():
+    locate()
+    presets = [json.loads(json.dumps(p)) for p in FACTORY]
+    err = None
+    try:
+        cfg = read_config()
+        for p in (cfg or {}).get("presets", []):
+            pos = p.get("pos")
+            if pos in (0, 1, 2, 3):
+                presets[pos] = p
+    except Exception as e:
+        err = f"couldn't read the mic's config.json ({e}); showing factory presets. Saving will back it up first."
+    recipes = {r["name"]: r for r in RECIPES}
+    # validated like a saved preset (adds "trigger"), so an untouched default isn't marked "edited"
+    factory = FACTORY + [validate(dict({k: v for k, v in recipes[n].items() if k != "blurb"}, pos=4 + i)) for i, n in enumerate(DEFAULT_B)]
+    presets += [json.loads(json.dumps(p)) for p in factory[4:]]
+    try:
+        with open(os.path.join(DISK, "banks.json")) as f:
+            for i, p in enumerate(json.load(f)["B"][:4]):
+                presets[4 + i] = dict(p, pos=4 + i)
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        err = f"couldn't read the mic's banks.json ({e}); showing the default bank B."
+    return {"disk": os.path.isdir(DISK), "presets": presets, "factory": factory, "error": err,
+            "effects": {k: v for k, v in EFFECTS.items()}, "once": sorted(ONCE), "shapes": SHAPES,
+            "info": INFO, "mods": MOD_INFO, "cost": COST, "base_cost": BASE_COST, "heavy": HEAVY, "banks": not os.path.exists(BANKS_OFF),
+            "recipes": [dict(r, pos=0) for r in RECIPES]}
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def reply(self, code, body, ctype="application/json"):
+        data = body.encode() if isinstance(body, str) else json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if self.path.split("?")[0] == "/":
+            return self.reply(200, PAGE, "text/html; charset=utf-8")
+        if self.path == "/api/state":
+            return self.reply(200, state())
+        if self.path.split("?")[0] == "/figure":   # the "two banks" drawing the FX MIC app shows
+            try:
+                with open(os.path.expanduser("~/.local/share/fxmic/app/hairline/hairline-banks.html")) as f:
+                    return self.reply(200, f.read(), "text/html; charset=utf-8")
+            except OSError:
+                pass
+        self.reply(404, {"error": "not found"})
+
+    def do_POST(self):
+        # only accept requests from our own page (blocks other websites from poking a localhost port)
+        if self.headers.get("Origin") not in (None, f"http://127.0.0.1:{self.server.server_port}"):
+            return self.reply(403, {"error": "forbidden"})
+        try:
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+            locate()
+            if not os.path.isdir(DISK) and self.path != "/api/try":
+                raise ValueError("the mic's disk isn't mounted: plug in USB-C (and press the handle so it's on)")
+            if self.path == "/api/try":
+                return self.reply(200, {"message": try_on_mic(body.get("preset") or {})})
+            if self.path not in ("/api/save", "/api/factory", "/api/banks"):
+                return self.reply(404, {"error": "not found"})
+            presets = [validate(p) for p in body.get("presets", [])] if self.path == "/api/save" else None   # fail before pausing anything
+            ptt(False)
+            try:
+                if self.path == "/api/save":
+                    return self.reply(200, {"message": save(presets)})
+                if self.path == "/api/banks":
+                    return self.reply(200, {"message": set_banks(bool(body.get("on")))})
+                d = backup()
+                for f in (CONFIG, os.path.join(DISK, "banks.json"), os.path.join(DISK, "banks.py")):
+                    if os.path.exists(f):
+                        os.remove(f)
+                return self.reply(200, {"message": f"config.json removed (backup in {d}); " + eject() +
+                                         " Presets you changed stay in the mic's memory until it powers off (take a battery out)."})
+            finally:
+                ptt(True)
+        except (ValueError, KeyError, TypeError, AttributeError) as e:
+            self.reply(400, {"error": str(e)})
+        except OSError as e:
+            self.reply(500, {"error": f"couldn't write to the mic: {e}"})
+
+PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><title>mic fx · sound lab</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+/* look borrowed from TE's own hardware: light grey plate, black hairlines, a black KO II style display,
+   OP-1 style colour-coded encoders. System fonts only: the page works offline. */
+:root{--bg:#f1f2f2;--plate:#e4e5e5;--card:#fafafa;--fg:#0f0e12;--mut:#77787a;--line:#0f0e12;--soft:#c9caca;
+  --disp:#0f0e12;--dfg:#f1f2f2;--dmut:#6c6c70;--orange:#ff5a1f;--blue:#3b7be0;--green:#2ea36c;--pink:#d4508f;--ochre:#e2a72e;--grey:#a9a9ab;
+  --sans:"Helvetica Neue",Helvetica,Arial,sans-serif;--mono:ui-monospace,"SF Mono",Menlo,monospace}
+@media (prefers-color-scheme:dark){:root{--bg:#161618;--plate:#1e1e21;--card:#222226;--fg:#ececec;--mut:#8c8c90;--line:#3a3a3e;--soft:#333337;--disp:#050506}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:300 15px/1.45 var(--sans);-webkit-font-smoothing:antialiased}
+.mono,.tag,.cap{font-family:var(--mono)}
+.cap{font-size:10px;letter-spacing:.1em;text-transform:uppercase;color:var(--mut);font-weight:400}
+button,input,select{font:inherit;color:inherit}
+:focus-visible{outline:2px solid var(--orange);outline-offset:2px}
+
+/* header */
+header{position:sticky;top:0;z-index:5;display:flex;align-items:center;gap:14px;padding:12px 28px;background:color-mix(in srgb,var(--bg) 88%,transparent);
+  backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
+.brand{display:flex;align-items:baseline;gap:10px;white-space:nowrap}
+.brand b{font-weight:300;font-size:22px;letter-spacing:-.01em}.brand b sup{color:var(--orange);font-size:11px;margin-left:1px;font-family:var(--mono)}
+#conn{flex:1;min-width:0;display:flex;align-items:center;gap:8px;font-size:14px;font-weight:400;color:var(--fg);white-space:nowrap;overflow:hidden}
+#conn svg{width:15px;height:18px;flex:0 0 auto}
+#conn small{font-size:13px;font-weight:300;color:var(--mut);overflow:hidden;text-overflow:ellipsis}
+#conn.off{color:#e0402a}
+/* messages: a card that rises from the bottom, says one thing in plain words, then leaves */
+#toast{position:fixed;left:50%;bottom:28px;z-index:9;transform:translate(-50%,24px);opacity:0;pointer-events:none;display:flex;align-items:flex-start;gap:14px;
+  width:min(560px,calc(100vw - 32px));padding:16px 18px;border-radius:12px;background:var(--disp);color:var(--dfg);box-shadow:0 12px 40px #0006,inset 0 0 0 1px #000;
+  transition:transform .28s cubic-bezier(.2,.8,.2,1),opacity .2s}
+#toast.show{transform:translate(-50%,0);opacity:1;pointer-events:auto}
+#toast .bar{width:4px;align-self:stretch;border-radius:2px;background:var(--dmut);flex:0 0 auto}
+#toast.ok .bar{background:var(--green)}#toast.err .bar{background:#e0402a}#toast.busy .bar{background:var(--orange);animation:pulse 1s infinite}
+#toast p{margin:0;flex:1;font-size:15px;line-height:1.4}#toast p::first-letter{text-transform:uppercase}
+#toast button{background:none;border:0;color:var(--dmut);font-size:20px;line-height:1;cursor:pointer;padding:0 2px}
+
+/* hardware keys */
+.key{display:inline-flex;align-items:center;gap:7px;height:34px;padding:0 14px;border:1px solid var(--line);border-radius:6px;background:var(--card);cursor:pointer;
+  font-family:var(--mono);font-size:11px;letter-spacing:.08em;text-transform:uppercase;box-shadow:0 2px 0 var(--line);transition:transform .08s,box-shadow .08s,background .15s;user-select:none}
+.key:hover{background:var(--plate)}
+.key:active{transform:translateY(2px);box-shadow:0 0 0 var(--line)}
+.key:disabled{opacity:.35;cursor:not-allowed;transform:none}
+.key.dark{background:var(--fg);color:var(--bg)}.key.orange{background:var(--orange);color:#fff;border-color:var(--line)}
+.key.sq{width:30px;height:30px;padding:0;justify-content:center;box-shadow:0 1px 0 var(--line)}
+.key svg{width:16px;height:14px}
+
+
+main{max-width:1080px;margin:0 auto;padding:22px 28px 80px}
+
+/* slot keys */
+.slots{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:18px}
+.slot{position:relative;text-align:left;height:74px;padding:12px 14px;border:1px solid var(--line);border-radius:8px;background:var(--card);cursor:pointer;box-shadow:0 3px 0 var(--line);transition:transform .08s,box-shadow .08s}
+.slot:active{transform:translateY(3px);box-shadow:none}
+.slot .n{font-family:var(--mono);font-size:10px;letter-spacing:.1em;color:var(--mut)}
+.slot .nm{display:block;font-size:20px;margin-top:6px;letter-spacing:.01em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.slot.on{background:var(--fg);color:var(--bg)}.slot.on .n{color:var(--grey)}
+.slot.on{box-shadow:0 3px 0 var(--orange)}
+.slot .chg{position:absolute;right:12px;bottom:10px;font-family:var(--mono);font-size:9px;letter-spacing:.1em;text-transform:uppercase;padding:1px 5px;border:1px solid currentColor;border-radius:3px;opacity:.7}
+
+/* the display */
+.display{background:var(--disp);color:var(--dfg);border-radius:12px;padding:20px 22px;box-shadow:inset 0 0 0 1px #000,0 1px 0 #fff3;margin-bottom:26px}
+.d-top{display:flex;align-items:flex-start;gap:20px;flex-wrap:wrap}
+.d-num{font-family:var(--mono);font-size:11px;color:var(--dmut);letter-spacing:.1em}
+.d-name{display:block;background:none;border:0;border-bottom:1px dashed #333;color:var(--dfg);font:200 46px/1.05 var(--sans);text-transform:uppercase;letter-spacing:.02em;width:100%;max-width:9.5em;padding:0 0 2px}
+.d-top>div:first-child{flex:1 1 260px;min-width:0}
+.d-name:focus{outline:none;border-bottom-color:var(--orange)}
+.d-load{margin-left:auto;flex:0 1 290px;min-width:0}
+.cells{display:flex;gap:3px;margin:6px 0 5px}.cells i{flex:1;height:14px;border-radius:2px;background:#26262a;transition:background .25s}
+.d-load .v{font-family:var(--mono);font-size:11px;color:var(--dmut);max-width:300px}
+.d-load .v b{font-weight:400;color:var(--dfg)}
+.chain{display:flex;align-items:center;gap:0;margin:22px 0 4px;overflow-x:auto;padding-bottom:4px}
+.tag{font-size:10px;letter-spacing:.1em;text-transform:uppercase;padding:3px 7px;border:1px solid #444;border-radius:3px;color:var(--dmut);white-space:nowrap}
+.wire{flex:0 0 22px;height:1px;background:#555}
+.tile{flex:0 0 auto;display:flex;flex-direction:column;align-items:center;gap:5px;background:none;border:0;padding:0 2px;cursor:pointer}
+.tile .sq{width:46px;height:46px;border-radius:7px;display:grid;place-items:center;background:var(--c);color:#0f0e12;transition:transform .15s}
+.tile:hover .sq{transform:translateY(-3px)}
+.tile .sq svg{width:26px;height:22px}
+.tile span{font-family:var(--mono);font-size:9px;letter-spacing:.1em;text-transform:uppercase;color:var(--dmut)}
+.d-prev{margin-top:18px;padding-top:16px;border-top:1px solid #26262a;display:grid;grid-template-columns:1fr auto auto;gap:10px 22px;align-items:center}
+.wavebox{position:relative;height:64px;border-radius:6px;background:#17171a;overflow:hidden}
+.wavebox canvas{width:100%;height:100%;display:block}
+.wavebox .empty{position:absolute;inset:0;display:grid;place-items:center;font-family:var(--mono);font-size:10px;letter-spacing:.1em;text-transform:uppercase;color:var(--dmut)}
+.d-keys{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.display .key{background:#1f1f23;color:var(--dfg);border-color:#000;box-shadow:0 2px 0 #000}
+.display .key:hover{background:#2a2a2f}
+.display .key.rec .dot{width:9px;height:9px;border-radius:50%;background:#e0402a}
+.display .key.rec.live{background:#e0402a;color:#fff}.display .key.rec.live .dot{background:#fff;animation:pulse 1s infinite}
+.display .key.fx{background:var(--orange);color:#fff}
+.d-knobs{display:flex;gap:18px}
+.d-note{grid-column:1/-1;font-family:var(--mono);font-size:10px;letter-spacing:.04em;color:var(--dmut)}
+@keyframes pulse{50%{opacity:.2}}
+
+/* recipes */
+.sec-h{display:flex;align-items:baseline;gap:12px;margin:28px 0 12px;padding-bottom:8px;border-bottom:1px solid var(--line)}
+.sec-h .no{font-family:var(--mono);font-size:11px;color:var(--orange)}
+.sec-h h2{margin:0;font-weight:300;font-size:22px;letter-spacing:-.01em}
+.sec-h .cap{margin-left:auto;text-transform:none;letter-spacing:.02em}
+.chips{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px}
+.chip{display:flex;flex-direction:column;gap:6px;align-items:flex-start;padding:10px 12px;border:1px solid var(--line);border-radius:7px;background:var(--card);cursor:pointer;text-align:left;box-shadow:0 2px 0 var(--line);transition:transform .08s,box-shadow .08s,background .15s}
+.chip:hover{background:var(--plate)}.chip:active{transform:translateY(2px);box-shadow:none}
+.chip b{font-weight:400;font-size:14px;letter-spacing:.02em;white-space:nowrap}
+.chip .bl{font-size:12px;line-height:1.3;color:var(--mut)}
+.chip.die{background:var(--fg);color:var(--bg)}.chip.die b{display:flex;gap:6px;align-items:center}
+
+/* effect modules */
+.mod{background:var(--card);border:1px solid var(--line);border-radius:10px;margin-bottom:12px;overflow:hidden;transition:box-shadow .3s}
+.mod.flash{box-shadow:0 0 0 3px var(--orange)}
+.mod-h{display:flex;align-items:center;gap:12px;padding:12px 14px;border-bottom:1px solid var(--soft)}
+.mod-h .ix{font-family:var(--mono);font-size:10px;width:20px;height:20px;border:1px solid var(--fg);border-radius:50%;display:grid;place-items:center;flex:0 0 auto}
+.mod-h .ic{width:34px;height:34px;border-radius:6px;background:var(--c);color:#0f0e12;display:grid;place-items:center;flex:0 0 auto}
+.mod-h .ic svg{width:20px;height:17px}
+.mod-h .tt{min-width:0}.mod-h .tt b{font-weight:400;font-size:18px}.mod-h .tt .cap{margin-left:8px}
+.mod-h .tt p{margin:1px 0 0;color:var(--mut);font-size:13px}
+.mod-h .ctl{margin-left:auto;display:flex;gap:6px}
+.encs{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:4px 8px;padding:14px 10px 12px}
+.enc{display:flex;flex-direction:column;align-items:center;text-align:center;padding:4px}
+.enc label{font-size:13px;margin-top:4px;line-height:1.2}
+.enc input{width:74px;margin-top:3px;text-align:center;font-family:var(--mono);font-size:11px;background:transparent;border:1px solid transparent;border-radius:4px;padding:2px}
+.enc input:hover,.enc input:focus{border-color:var(--soft);outline:none}
+.enc .ends{display:flex;justify-content:space-between;gap:6px;width:100%;margin-top:3px;font-size:10px;line-height:1.2;color:var(--mut)}
+.enc .ends span:last-child{text-align:right}
+
+/* knob */
+.knob{width:62px;height:62px;cursor:ns-resize;touch-action:none;border-radius:50%;--c:var(--blue)}
+.knob svg{width:100%;height:100%;overflow:visible}
+.knob .trk{stroke:var(--soft)}.knob .val{stroke:var(--c)}
+.knob .cap0{fill:var(--card);stroke:var(--line);stroke-width:1}
+.knob .ind{stroke:var(--fg);transition:none}
+.knob:hover .cap0{fill:var(--plate)}
+.display .knob .trk{stroke:#2c2c31}.display .knob .cap0{fill:#1f1f23;stroke:#000}.display .knob .ind{stroke:var(--dfg)}
+.d-knobs .enc label{color:var(--dmut);font-family:var(--mono);font-size:9px;letter-spacing:.1em;text-transform:uppercase}
+.d-knobs .enc input{color:var(--dfg)}
+
+/* add module */
+.adds{display:flex;flex-wrap:wrap;gap:8px;margin:6px 0 4px}
+.adds .key .sw{width:10px;height:10px;border-radius:2px;background:var(--c)}
+
+/* controls (squeeze / shake / wobble) */
+.ctrls{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px}
+.ctrl{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px}
+.ctrl.off{background:transparent;border-style:dashed}
+.ctrl-h{display:flex;align-items:center;gap:10px}
+.ctrl-h b{font-weight:400;font-size:18px}
+.ctrl p{margin:4px 0 10px;color:var(--mut);font-size:13px}
+.sw-t{margin-left:auto;position:relative;width:40px;height:22px;flex:0 0 auto}
+.sw-t input{position:absolute;inset:0;opacity:0;margin:0;cursor:pointer}
+.sw-t i{position:absolute;inset:0;border:1px solid var(--line);border-radius:11px;background:var(--plate);transition:background .2s;pointer-events:none}
+.sw-t i::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:var(--fg);transition:transform .2s}
+.sw-t input:checked+i{background:var(--orange)}.sw-t input:checked+i::after{transform:translateX(18px);background:#fff}
+.row{display:flex;align-items:center;gap:10px;margin:8px 0}
+.row>.cap{width:62px;flex:0 0 auto}
+.row select,.row input[type=number]{background:var(--bg);border:1px solid var(--soft);border-radius:6px;padding:6px 8px;font-size:13px;min-width:0}
+.row select{flex:1}.row input[type=number]{width:90px;font-family:var(--mono)}
+.row .hint{font-size:12px;color:var(--mut)}
+.shapes{display:flex;gap:6px}.shapes .key{width:44px;padding:0;justify-content:center}.shapes .key svg{width:24px;height:18px}
+.shapes .key.on{background:var(--fg);color:var(--bg)}
+footer{margin-top:40px;padding-top:12px;border-top:1px solid var(--soft);display:flex;gap:20px;flex-wrap:wrap}
+
+@media (max-width:980px){.d-prev{grid-template-columns:1fr auto}.d-prev .wavebox{grid-column:1/-1}}
+@media (max-width:760px){.slots{grid-template-columns:repeat(2,1fr)}.d-prev{grid-template-columns:1fr}.d-load{margin-left:0}header{flex-wrap:wrap}}
+@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+/* inside the FX MIC app: the lower half of its SOUNDS pane, on the app's light plate. The sound's name, load and
+   glyph chain are on the app's own screen, and its eight keys pick the sound, so those parts are hidden here. */
+html.app{color-scheme:light;--bg:transparent;--plate:#dbd9d4;--card:#f1efeb;--fg:#1d1c1f;--mut:#6d6e70;--line:rgba(60,50,40,.22);--soft:#c9c6c0;--disp:#08080a;--dfg:#f1f2f2;--dmut:#7d769a;
+  --frame:#3b2d4f;--ksh:rgba(70,60,50,.3);--khl:rgba(255,255,255,.92);--kin:rgba(70,60,50,.36);--ease:cubic-bezier(.23,1,.32,1)}
+html.app,html.app body{height:100%;background:transparent;overflow:hidden}
+html.app body{display:flex;flex-direction:column;font-size:12px;-webkit-user-select:none;user-select:none;cursor:default}
+html.app .brand,html.app footer,html.app #tabs,html.app .d-top,html.app .display>.chain{display:none}
+html.app main{flex:1;min-height:0;overflow:hidden auto;max-width:none;margin:0;padding:9px 5px 26px}
+html.app #conn{flex:none;margin:0 2px 9px;gap:6px;font:600 7.5px/1.3 var(--mono);letter-spacing:.11em;text-transform:uppercase;color:var(--mut);white-space:normal}
+html.app #conn svg{width:9px;height:11px} html.app #conn small{font:inherit;color:inherit;opacity:.75}
+/* try and save: two caps in a dark tray, like the app's own keys */
+html.app header{position:static;display:grid;grid-template-columns:1fr 1fr;gap:3px;margin:0 2px;padding:3px;border:0;border-radius:9px;background:#141415;backdrop-filter:none;-webkit-backdrop-filter:none;
+  box-shadow:inset 0 2px 5px #000,0 1px 0 rgba(255,255,255,.9),0 -1px 0 rgba(0,0,0,.14)}
+html.app header .key,html.app header .key:hover{position:relative;isolation:isolate;height:40px;justify-content:center;border:0;border-radius:6px;--k:#ebe8e3;color:#2b2a2d;font:700 9.5px/1 var(--mono);letter-spacing:.12em;
+  background:linear-gradient(color-mix(in srgb,var(--k) 96%,#fff),color-mix(in srgb,var(--k) 92%,#000));box-shadow:inset 0 1px 0 rgba(255,255,255,.5),inset 0 -1px 0 rgba(0,0,0,.12);transform:none}
+html.app header .key::before{content:"";position:absolute;z-index:-1;inset:5px;border-radius:999px;background:linear-gradient(160deg,color-mix(in srgb,var(--k) 78%,#fff),var(--k) 55%,color-mix(in srgb,var(--k) 90%,#000));
+  box-shadow:2px 3px 5px rgba(60,40,30,.3),5px 8px 13px rgba(60,40,30,.15),-2px -2px 4px rgba(255,255,255,.5),inset 0 1px 0 rgba(255,255,255,.6),inset 0 0 0 transparent;
+  transition:box-shadow .13s var(--ease),transform .13s var(--ease)}
+html.app header .key.orange,html.app header .key.orange:hover{--k:#f95c22;color:#fff}
+html.app header .key:not(:disabled):active::before{transform:scale(.975);box-shadow:0 0 0 transparent,0 0 0 transparent,0 0 0 transparent,inset 0 0 0 transparent,inset 2px 3px 6px rgba(60,40,30,.4)}
+html.app header .key:disabled,html.app header .key:disabled:hover{opacity:1;--k:#e6e3de;color:rgba(43,42,45,.36)} html.app header .key:disabled::before{background:none;box-shadow:none}
+@media (hover:hover) and (pointer:fine){html.app header .key:not(:disabled):hover{filter:brightness(1.03)}}
+/* every other key: a moulded cap standing on the plate */
+html.app main .key,html.app main .key:hover{border:0;--k:#eeebe6;color:#2b2a2d;background:linear-gradient(160deg,color-mix(in srgb,var(--k) 82%,#fff),var(--k) 55%,color-mix(in srgb,var(--k) 90%,#000));
+  box-shadow:1.5px 2.5px 4px var(--ksh),-1px -1px 2px var(--khl),inset 0 1px 0 rgba(255,255,255,.6),inset 0 0 0 transparent;transition:box-shadow .13s var(--ease),transform .13s var(--ease),filter .15s;transform:none}
+html.app main .key:not(:disabled):active,html.app main .shapes .key.on{transform:scale(.97);box-shadow:0 0 0 transparent,0 0 0 transparent,inset 0 0 0 transparent,inset 1.5px 2.5px 5px var(--kin)}
+html.app main .shapes .key.on{color:var(--orange)}
+html.app main .key:disabled{box-shadow:inset 0 1px 0 var(--khl)}
+html.app .key.sq{width:24px;height:24px} html.app .adds{gap:6px;margin:4px 2px} html.app .adds .key{height:28px;padding:0 9px;font-size:9px}
+html.app .fact{margin:16px 2px 0} html.app .fact .key{width:100%;justify-content:center;height:30px;font-size:9px;color:var(--mut)}
+/* section rules: small print */
+html.app .sec-h{margin:15px 2px 8px;padding-bottom:5px;gap:7px;border-bottom:1px solid rgba(60,50,40,.2);box-shadow:0 1px 0 rgba(255,255,255,.75)}
+html.app #main>.sec-h:first-child{margin-top:0}
+html.app .sec-h .no{font-size:8px;font-weight:700} html.app .sec-h h2{font:700 8px/1 var(--mono);letter-spacing:.14em;text-transform:uppercase}
+html.app .sec-h .cap{font-size:7.5px;text-transform:uppercase;letter-spacing:.1em}
+/* effect and control modules: raised cards */
+html.app .mod,html.app .ctrl{border:0;border-radius:8px;margin:0 2px 8px;background:linear-gradient(#f4f2ee,#e9e6e1);box-shadow:inset 0 1px 0 rgba(255,255,255,.95),1px 2px 5px rgba(70,60,50,.24),0 0 0 .5px rgba(60,50,40,.16)}
+html.app .mod.flash{box-shadow:0 0 0 2.5px var(--orange)}
+html.app .ctrl.off{background:none;box-shadow:inset 0 1px 3px rgba(60,50,40,.32),0 1px 0 rgba(255,255,255,.9)}
+html.app .mod-h{gap:8px;padding:8px 9px;border-bottom:1px solid rgba(60,50,40,.12)}
+html.app .mod-h .ix{width:16px;height:16px;font-size:8px;border-color:rgba(43,42,45,.5)}
+html.app .mod-h .ic,html.app .tile .sq{box-shadow:inset 0 1px 0 rgba(255,255,255,.45),inset 0 -2px 0 rgba(0,0,0,.18),1px 2px 3px rgba(70,60,50,.3)}
+html.app .mod-h .ic{width:30px;height:30px}
+html.app .mod-h .tt{flex:1 1 0} html.app .mod-h .tt b{font-size:13px;font-weight:500;letter-spacing:.03em} html.app .mod-h .tt .cap{font-size:7.5px;margin-left:5px}
+html.app .mod-h .tt p{font-size:10.5px;line-height:1.25} html.app .mod-h .ctl{gap:4px}
+html.app .encs{grid-template-columns:repeat(3,minmax(0,1fr));gap:4px 2px;padding:10px 4px 8px}
+html.app .enc{padding:2px;min-width:0} html.app .enc label{font-size:10.5px} html.app .enc .ends{font-size:8.5px} html.app .enc input{width:60px;font-size:10px}
+html.app .knob{width:52px;height:52px}
+html.app .knob .cap0,html.app .knob:hover .cap0{fill:#f5f3ef;stroke:none;filter:drop-shadow(1.5px 2.5px 2.5px rgba(70,60,50,.42)) drop-shadow(-1px -1px 1px rgba(255,255,255,.95))}
+html.app .knob .trk{stroke:#cbc8c2}
+html.app .ctrls{grid-template-columns:minmax(0,1fr);gap:0} html.app .ctrl{padding:9px 11px}
+html.app .ctrl-h b{font-size:13px;font-weight:500} html.app .ctrl p{font-size:10.5px;margin:3px 0 8px}
+html.app .row{gap:7px;margin:6px 0;flex-wrap:wrap} html.app .row>.cap{width:50px;font-size:7.5px} html.app .row .hint{font-size:10px}
+html.app .row select,html.app .row input[type=number]{font-size:11px;padding:4px 6px;border:0;background:#f9f8f5;box-shadow:inset 0 1px 2px rgba(60,50,40,.38),0 1px 0 #fff}
+html.app .shapes .key{width:36px;height:28px}
+html.app .sw-t{width:46px;height:23px}
+html.app .sw-t i,html.app .sw-t input:checked+i{border:0;border-radius:6px;background:linear-gradient(#0e0e0f,#1d1d1f);box-shadow:inset 0 2px 4px #000,0 1px 0 rgba(255,255,255,.9)}
+html.app .sw-t i::after,html.app .sw-t input:checked+i::after{top:2.5px;left:2.5px;width:20px;height:18px;border-radius:4px;background:linear-gradient(160deg,#fbf9f6,#e6e3de 55%,#d2cfc9);box-shadow:1px 2px 3px rgba(0,0,0,.55),inset 0 1px 0 #fff;transition:transform .16s var(--ease)}
+html.app .sw-t input:checked+i::after{transform:translateX(21px)}
+html.app .sw-t i::before{content:"";position:absolute;left:7px;top:9px;width:5px;height:5px;border-radius:50%;background:#1edc86;box-shadow:0 0 5px #1edc86}
+/* hear it on this Mac: a small screen, like the app's */
+html.app .display{margin:6px 6px 12px;padding:11px;border-radius:9px;background:#08080a;box-shadow:0 0 0 4px #1a1a1c,0 -1px 1px 4px rgba(0,0,0,.5),0 1.5px 0 4.5px rgba(255,255,255,.85),inset 0 0 28px rgba(90,70,170,.14)}
+html.app .d-prev{margin:0;padding:0;border:0;grid-template-columns:minmax(0,1fr);gap:9px}
+html.app .wavebox{height:46px;border-radius:3px;background:#0d0d11;box-shadow:inset 0 0 0 1.5px var(--frame)}
+html.app .d-keys{gap:6px;flex-wrap:nowrap} html.app main .d-keys .key,html.app main .d-keys .key:hover{flex:1;height:28px;padding:0 4px;justify-content:center;font-size:8.5px;--k:#2a2a2f;color:#f1f2f2;box-shadow:1.5px 2.5px 5px #000,inset 0 1px 0 rgba(255,255,255,.14),inset 0 0 0 transparent}
+html.app main .d-keys .key.fx,html.app main .d-keys .key.fx:hover{--k:#f95c22;color:#fff} html.app main .d-keys .key.rec.live{--k:#e0402a}
+html.app main .d-keys .key:not(:disabled):active{box-shadow:0 0 0 transparent,inset 0 0 0 transparent,inset 1.5px 2.5px 5px #000}
+html.app .d-knobs{justify-content:space-around} html.app .display .knob .cap0,html.app .display .knob:hover .cap0{fill:#26262b;filter:drop-shadow(1.5px 2.5px 3px #000)}
+html.app .d-note{font-size:7.5px;letter-spacing:.11em;line-height:1.5;text-transform:uppercase;color:#7d769a}
+/* recipes: caps in a tray */
+html.app .chips{grid-template-columns:repeat(2,minmax(0,1fr));gap:3px;margin:0 2px;padding:3px;border-radius:9px;background:#141415;box-shadow:inset 0 2px 5px #000,0 1px 0 rgba(255,255,255,.9),0 -1px 0 rgba(0,0,0,.14)}
+html.app .chip,html.app .chip:hover{border:0;border-radius:6px;padding:8px 10px;gap:4px;min-width:0;color:#2b2a2d;background:linear-gradient(160deg,#f6f4f0,#e9e6e1 55%,#dcd9d3);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.95),inset 0 -1px 0 rgba(0,0,0,.1),inset 0 0 0 transparent;transition:box-shadow .13s var(--ease),transform .13s var(--ease),filter .15s;transform:none}
+html.app .chip b{font:700 9px/1 var(--mono);letter-spacing:.1em;text-transform:uppercase} html.app .chip.die svg{width:13px;height:11px;flex:none} html.app .chip .bl{font-size:10px;line-height:1.25}
+html.app .chip.die,html.app .chip.die:hover{color:#f3f3f1;background:linear-gradient(160deg,#55545a,#3a393d 55%,#2a292c)}
+html.app .chip:active{box-shadow:inset 0 0 0 transparent,inset 0 0 0 transparent,inset 2px 3px 6px var(--kin)}
+@media (hover:hover) and (pointer:fine){html.app .chip:hover,html.app main .key:not(:disabled):hover{filter:brightness(1.04)}}
+html.app main{order:1;padding-bottom:12px} html.app #conn{order:2;margin:6px 4px 0} html.app #conn:not(.off){display:none}
+html.app header{order:3;margin:6px 2px 3px}
+</style></head><body>
+<header><div class="brand"><b>mic<sup>fx</sup></b><span class="cap">sound lab</span></div><div id="conn" role="status"><small>looking for the mic…</small></div>
+<button id="factoryAll" class="key" title="Remove config.json from the mic (backed up first)">factory</button>
+<button id="try" class="key dark" title="Hear this slot on the real mic now, without saving">▶ try on mic</button>
+<button id="save" class="key orange">save to mic</button></header>
+<main><div class="slots" id="tabs"></div><div id="main"></div>
+<footer><span class="cap">drag a knob up or down · shift = fine · double-click = back to where it was · arrow keys work too</span></footer></main>
+<div id="toast" role="status" aria-live="polite"><i class="bar"></i><p></p><button aria-label="dismiss">×</button></div>
+<script>
+const APP = /[?&]app\b/.test(location.search);
+if (APP) { document.documentElement.classList.add('app');   // status line above the try/save tray, factory at the end of the scroll
+  const w = document.createElement('div'); w.className = 'fact'; w.append(document.getElementById('factoryAll')); w.firstChild.textContent = 'restore factory sounds'; document.querySelector('main').append(w);
+  document.body.insertBefore(document.getElementById('conn'), document.querySelector('header')); }
+const slotArg = /[?&]slot=(\d)/.exec(location.search);
+let S, P, cur = slotArg ? +slotArg[1] : 0;
+const lab = i => 'AB'[i >> 2] + (i % 4 + 1);
+const $ = (t, a = {}, ...kids) => { const e = document.createElement(t); for (const [k, v] of Object.entries(a)) k.startsWith('on') ? e.addEventListener(k.slice(2), v) : k === 'text' ? e.textContent = v : e.setAttribute(k, v); e.append(...kids); return e; };
+const svg = s => { const t = document.createElement('template'); t.innerHTML = s.trim(); return t.content.firstChild; };
+let toastT;
+function status(m, c = '') {   // c: ok | err | busy | ''
+  const t = document.getElementById('toast'); t.querySelector('p').textContent = m; t.className = 'show ' + c;
+  t.querySelector('button').onclick = () => t.classList.remove('show');
+  clearTimeout(toastT); if (c !== 'err' && c !== 'busy') toastT = setTimeout(() => t.classList.remove('show'), 5000);
+}
+function conn(on) {
+  const c = document.getElementById('conn'); c.className = on ? '' : 'off';
+  c.replaceChildren(svg('<svg viewBox="0 0 14 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><rect x="3.5" y="1" width="7" height="10" rx="3.5"/><path d="M1 8.5a6 6 0 0 0 12 0M7 14.5V17"/></svg>'),
+    document.createTextNode(on ? 'Mic connected' : APP ? 'Mic\u2019s disk is not on this Mac' : 'Mic not found'), $('small', { text: on ? 'ready to try and save' : APP ? 'try still works \u00b7 saving needs the disk' : 'plug in USB-C, squeeze the handle, reload' }));
+}
+const clone = o => JSON.parse(JSON.stringify(o));
+const changed = i => JSON.stringify(P[i]) !== JSON.stringify(S.factory[i]);
+const names = eff => S.effects[eff].map(p => p[0]);
+const fname = eff => (S.info[eff] || [eff])[0];
+const plabel = (eff, p) => ((S.info[eff] || [, , {}])[2][p] || [p])[0];
+const load = p => S.base_cost + p.list.reduce((a, e) => a + (S.cost[e.effect] || 0), 0);
+
+// KO II-style flat colours per effect, OP-1-style colour-coded encoders per dial
+const FXC = { DIST: 'var(--orange)', HARMONY: 'var(--pink)', REVERB: 'var(--blue)', DELAY: 'var(--ochre)', LOWPASS: 'var(--grey)', HIGHPASS: 'var(--grey)', EQUALIZER: '#e8c547',
+  RING: 'var(--green)', SSB: '#8d74e0', SAMPLE: '#f1f2f2', NONE: '#55555a' };
+const ENC = ['var(--blue)', 'var(--green)', 'var(--grey)', 'var(--orange)'];
+const ICON = {
+  DIST: '<polyline points="2,14 6,5 10,15 14,4 18,15 22,6"/>', HARMONY: '<path d="M7 17V3M3 7l4-4 4 4M17 3v14M13 13l4 4 4-4"/>',
+  REVERB: '<rect x="2" y="2" width="20" height="16" rx="1"/><rect x="6.5" y="5.5" width="11" height="9" rx="1"/><rect x="10.5" y="8.5" width="3" height="3"/>',
+  DELAY: '<path d="M3 2v16M9 5v10M15 7.5v5M20 9v2"/>', LOWPASS: '<path d="M2 6h9c5 0 7 5 11 12"/>', HIGHPASS: '<path d="M2 18C6 11 8 6 13 6h9"/>', EQUALIZER: '<path d="M2 15h5c2 0 3-11 5-11s3 11 5 11h5"/>',
+  RING: '<circle cx="8.5" cy="10" r="6"/><circle cx="15.5" cy="10" r="6"/>', SSB: '<path d="M2 15c2.5-8 5-8 7.5 0s5 8 7.5 0"/><path d="M15 4h7M19 1l3 3-3 3"/>',
+  SAMPLE: '<path d="M7 3.5l11 6.5-11 6.5z"/>', NONE: '<path d="M5 10h14"/>',
+  sine: '<path d="M2 10c3-9 7-9 10 0s7 9 10 0"/>', square: '<path d="M2 15V5h10v10h10V5"/>', sawtooth: '<path d="M2 15L12 5v10L22 5v10"/>', random: '<path d="M2 12h4V5h4v10h4V8h4v5h4"/>',
+  die: '<rect x="3" y="1" width="18" height="18" rx="3"/><circle cx="8" cy="6" r="1.3" fill="currentColor"/><circle cx="16" cy="14" r="1.3" fill="currentColor"/><circle cx="12" cy="10" r="1.3" fill="currentColor"/>',
+  up: '<path d="M12 16V4M6 10l6-6 6 6"/>', down: '<path d="M12 4v12M6 10l6 6 6-6"/>', x: '<path d="M5 4l14 12M19 4L5 16"/>' };
+const icon = k => svg(`<svg viewBox="0 0 24 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICON[k] || ICON.NONE}</svg>`);
+
+// an OP-1 style encoder: drag up/down, wheel, arrow keys, double-click to reset
+function knob({ lo, hi, value, color, label, onset }) {
+  const C = 2 * Math.PI * 24, A = 0.75 * C, start = value;
+  const el = $('div', { class: 'knob', tabindex: 0, role: 'slider', 'aria-label': label, 'aria-valuemin': lo, 'aria-valuemax': hi, style: `--c:${color}` });
+  const g = svg(`<svg viewBox="0 0 62 62"><circle class="trk" cx="31" cy="31" r="24" fill="none" stroke-width="5" stroke-linecap="round" stroke-dasharray="${A} ${C}" transform="rotate(135 31 31)"/>
+    <circle class="val" cx="31" cy="31" r="24" fill="none" stroke-width="5" stroke-linecap="round" transform="rotate(135 31 31)"/>
+    <circle class="cap0" cx="31" cy="31" r="17"/><line class="ind" x1="31" y1="31" x2="31" y2="17" stroke-width="2.2" stroke-linecap="round"/></svg>`);
+  el.append(g);
+  const arc = g.querySelector('.val'), ind = g.querySelector('.ind');
+  let v = value;
+  const draw = () => { const f = (v - lo) / (hi - lo); arc.setAttribute('stroke-dasharray', `${Math.max(0.01, A * f)} ${C}`);
+    ind.setAttribute('transform', `rotate(${-135 + 270 * f} 31 31)`); el.setAttribute('aria-valuenow', v); };
+  el.set = (x, quiet) => { x = Math.max(lo, Math.min(hi, +x)); if (!isFinite(x)) return; v = Math.round(x * 1000) / 1000; draw(); if (!quiet) onset(v); };
+  el.addEventListener('pointerdown', e => { el.setPointerCapture(e.pointerId); el.focus(); let y = e.clientY, base = v;
+    const mv = ev => el.set(base + (y - ev.clientY) / (ev.shiftKey ? 900 : 180) * (hi - lo));
+    const up = () => { el.removeEventListener('pointermove', mv); el.removeEventListener('pointerup', up); };
+    el.addEventListener('pointermove', mv); el.addEventListener('pointerup', up); });
+  el.addEventListener('wheel', e => { e.preventDefault(); el.set(v - Math.sign(e.deltaY) * (hi - lo) / (e.shiftKey ? 400 : 60)); }, { passive: false });
+  el.addEventListener('keydown', e => { const d = { ArrowUp: 1, ArrowRight: 1, ArrowDown: -1, ArrowLeft: -1, PageUp: 10, PageDown: -10 }[e.key];
+    if (d) { e.preventDefault(); el.set(v + d * (hi - lo) / 100); } });
+  el.addEventListener('dblclick', () => el.set(start));
+  draw();
+  return el;
+}
+
+async function refresh() {
+  S = await (await fetch('/api/state')).json();
+  P = clone(S.presets); if (!S.banks && cur > 3) cur = 0;
+  document.getElementById('save').disabled = !S.disk; document.getElementById('try').disabled = !S.disk && !APP;   // try goes over the serial prompt, which the app keeps open
+  conn(S.disk); if (S.error) status(S.error, 'err');
+  render();
+}
+
+function renderSlots() {
+  const t = document.getElementById('tabs'); t.replaceChildren();
+  P.forEach((p, i) => (S.banks || i < 4) && t.append($('button', { class: 'slot' + (i === cur ? ' on' : ''), onclick: () => { cur = i; render(); } },
+    $('span', { class: 'n', text: `bank ${lab(i)[0]} · ${i % 4 + 1}` }), $('span', { class: 'nm', text: p.name || '—' }),
+    ...(changed(i) ? [$('span', { class: 'chg', text: 'edited' })] : []))));
+}
+const tell = () => { try { if (parent !== window && parent.fxEdited) parent.fxEdited(); } catch (e) {} };
+const markTab = () => { renderSlots(); tell(); };
+window.fxlab = { get P() { return P; }, get S() { return S; }, get cur() { return cur; }, FXC, ICON, load, refresh: () => refresh(),
+  pick(i) { if (P && i !== cur && P[i]) { cur = i; render(); } },
+  rename(v) { if (P) { P[cur].name = String(v).toUpperCase().slice(0, 16); tell(); } },
+  focus(k) { const el = document.getElementById('mod' + k); if (el) { el.scrollIntoView({ behavior: 'smooth', block: 'start' }); el.classList.add('flash'); setTimeout(() => el.classList.remove('flash'), 900); } } };
+
+function render() {
+  renderSlots();
+  const p = P[cur], m = document.getElementById('main'); m.replaceChildren();
+  const c = $('div', { class: 'ctrls' }); ['handle', 'shake', 'lfo'].forEach(k => c.append(modEl(p, k)));
+  if (APP) {   // in the app the dials come first: the name, load and chain are on the app's screen above
+    m.append(secH('01', 'effects', 'top to bottom')); p.list.forEach((r, i) => m.append(rowEl(p, r, i))); m.append(addEl(p));
+    m.append(secH('02', 'controls', 'squeeze · shake · time'), c);
+    m.append(secH('03', 'hear it on this mac', 'an estimate'), displayEl(p));
+    m.append(secH('04', 'recipes', 'start from a character'), recipesEl());
+  } else {
+    m.append(displayEl(p));
+    m.append(secH('00', 'recipes', 'start from a character, then make it yours'), recipesEl());
+    m.append(secH('01', 'effects', 'your voice goes through these from top to bottom'));
+    p.list.forEach((r, i) => m.append(rowEl(p, r, i)));
+    m.append(addEl(p));
+    m.append(secH('02', 'controls', 'what squeezing, shaking and time do to the dials'), c);
+  }
+  drawWave(); tell();
+}
+const secH = (no, title, cap) => $('div', { class: 'sec-h' }, $('span', { class: 'no', text: no }), $('h2', { text: title }), $('span', { class: 'cap', text: cap }));
+
+function displayEl(p) {
+  const nameIn = $('input', { class: 'd-name', maxlength: 16, 'aria-label': 'slot name', spellcheck: 'false' }); nameIn.value = p.name || '';
+  nameIn.oninput = () => { p.name = nameIn.value.toUpperCase(); markTab(); };
+  const L = load(p), lit = Math.min(16, Math.round(L / 700 * 16));
+  const cells = $('div', { class: 'cells' }); for (let i = 0; i < 16; i++) { const at = (i + 1) * 700 / 16;
+    cells.append($('i', { style: i < lit ? `background:${at <= 450 ? 'var(--green)' : at <= S.heavy ? 'var(--ochre)' : '#e0402a'}` : '' })); }
+  const word = L < 450 ? 'light' : L < S.heavy ? 'medium' : 'heavy';
+  const chain = $('div', { class: 'chain' }, $('span', { class: 'tag', text: 'voice' }));
+  p.list.forEach((r, i) => chain.append($('i', { class: 'wire' }), $('button', { class: 'tile', title: S.info[r.effect]?.[1] || '', onclick: () => {
+    const el = document.getElementById('mod' + i); el.scrollIntoView({ behavior: 'smooth', block: 'center' }); el.classList.add('flash'); setTimeout(() => el.classList.remove('flash'), 900); } },
+    $('span', { class: 'sq', style: `--c:${FXC[r.effect]}` }, icon(r.effect)), $('span', { text: fname(r.effect) }))));
+  chain.append($('i', { class: 'wire' }), $('span', { class: 'tag', text: 'out' }));
+
+  const recording = mediaRec && mediaRec.state === 'recording';
+  const rec = $('button', { class: 'key rec' + (recording ? ' live' : ''), onclick: recToggle }, $('i', { class: 'dot' }), recording ? 'stop' : REC ? 'rec again' : 'rec');
+  const orig = $('button', { class: 'key', onclick: () => play(speaker(REC), 'orig') }, '▶ original'), fx = $('button', { class: 'key fx', onclick: previewFx }, '▶ with effect');
+  if (!REC || recording) orig.disabled = fx.disabled = true;
+  const dk = (label, get, setv, color) => { const out = $('input', { 'aria-label': label + ' value', readonly: '' }); out.value = Math.round(get() * 100) + '%';
+    return $('div', { class: 'enc' }, knob({ lo: 0, hi: 1, value: get(), color, label, onset: v => { setv(v); out.value = Math.round(v * 100) + '%'; } }), $('label', { text: label }), out); };
+  const wave = $('div', { class: 'wavebox' }, $('canvas', { id: 'wave' }));
+  if (!REC) wave.append($('div', { class: 'empty', text: recording ? '● recording: say something' : 'press rec and say something' }));
+
+  return $('section', { class: 'display' },
+    $('div', { class: 'd-top' }, $('div', {}, $('div', { class: 'd-num', text: `slot ${lab(cur)}` }), nameIn),
+      $('div', { class: 'd-load' }, $('div', { class: 'd-num', text: 'processor load' }), cells,
+        $('div', { class: 'v' }, $('b', { text: `${word} ${L}` }), L >= S.heavy ? ' · as heavy as the presets that restart your mic: remove an effect' : ` · keep under ${S.heavy}`))),
+    chain,
+    $('div', { class: 'd-prev' }, wave, $('div', { class: 'd-keys' }, rec, orig, fx),
+      $('div', { class: 'd-knobs' }, dk('squeeze', () => squeeze, v => squeeze = v, 'var(--dfg)'), dk('shake', () => shake, v => shake = v, 'var(--ochre)')),
+      $('div', { class: 'd-note', text: 'the preview plays like a small speaker: deep sounds fade, and quiet presets stay quiet. still an estimate: ▶ try on mic plays the real thing.' })));
+}
+
+function recipesEl() {
+  const box = $('div', { class: 'chips' });
+  S.recipes.forEach(r => box.append($('button', { class: 'chip', title: r.blurb, onclick: () => {
+    P[cur] = Object.assign(clone(r), { pos: cur }); delete P[cur].blurb; render(); status(`${r.name} is in slot ${lab(cur)}. ${r.blurb}`, 'ok'); } },
+    $('b', { text: r.name }), $('span', { class: 'bl', text: r.blurb.split('.')[0] }))));
+  box.append($('button', { class: 'chip die', onclick: surprise, title: 'A random variation of a recipe, within safe settings' }, $('b', {}, icon('die'), 'surprise me'), $('span', { class: 'cap', text: 'random but safe' })));
+  box.append($('button', { class: 'chip', onclick: () => { P[cur] = clone(S.factory[cur]); render(); status(`slot ${lab(cur)} back to ${cur < 4 ? 'factory' : 'default'} (not saved yet)`); } }, $('b', { text: cur < 4 ? 'factory' : 'default' }), $('span', { class: 'cap', text: S.factory[cur].name })));
+  return box;
+}
+
+function insertRow(at, row) { const p = P[cur]; p.list.splice(at, 0, row); for (const k of ['handle', 'shake', 'lfo']) if (p[k] && p[k].row !== undefined && p[k].row >= at) p[k].row++; render(); }
+function removeRow(i) { const p = P[cur]; p.list.splice(i, 1); for (const k of ['handle', 'shake', 'lfo']) if (p[k] && p[k].row !== undefined) { if (p[k].row === i) delete p[k]; else if (p[k].row > i) p[k].row--; } render(); }
+function moveRow(i, d) { const p = P[cur], j = i + d; if (j < 0 || j >= p.list.length) return; [p.list[i], p.list[j]] = [p.list[j], p.list[i]];
+  for (const k of ['handle', 'shake', 'lfo']) if (p[k] && p[k].row !== undefined) p[k].row = p[k].row === i ? j : p[k].row === j ? i : p[k].row; render(); }
+
+function rowEl(p, r, i) {
+  const info = S.info[r.effect] || [r.effect, '', {}];
+  const sq = (ic, title, fn) => { const b = $('button', { class: 'key sq', title, 'aria-label': title, onclick: fn }); b.append(icon(ic)); return b; };
+  const el = $('section', { class: 'mod', id: 'mod' + i },
+    $('div', { class: 'mod-h' }, $('span', { class: 'ix', text: i + 1 }), $('span', { class: 'ic', style: `--c:${FXC[r.effect]}` }, icon(r.effect)),
+      $('div', { class: 'tt' }, $('b', { text: info[0] }), $('span', { class: 'cap', text: r.effect }), $('p', { text: info[1] })),
+      $('div', { class: 'ctl' }, sq('up', 'move earlier', () => moveRow(i, -1)), sq('down', 'move later', () => moveRow(i, 1)), sq('x', 'remove this effect', () => removeRow(i)))));
+  if (r.effect === 'NONE') return el;
+  const encs = $('div', { class: 'encs' });
+  S.effects[r.effect].forEach(([n, lo, hi], j) => {
+    if (r[n] === undefined) r[n] = lo;
+    const pi = info[2][n] || [n, '', ''];
+    const nb = $('input', { inputmode: 'decimal', 'aria-label': pi[0] + ' exact value' }); nb.value = r[n];
+    const k = knob({ lo, hi, value: r[n], color: ENC[j % 4], label: pi[0], onset: v => { r[n] = v; nb.value = v; markTab(); } });
+    nb.onchange = () => k.set(nb.value);
+    encs.append($('div', { class: 'enc' }, k, $('label', { text: pi[0] }), nb, $('div', { class: 'ends' }, $('span', { text: pi[1] }), $('span', { text: pi[2] }))));
+  });
+  el.append(encs);
+  return el;
+}
+
+function addEl(p) {
+  const box = $('div', { class: 'adds' }, $('span', { class: 'cap', style: 'align-self:center;margin-right:4px', text: '+ add' }));
+  Object.keys(S.effects).filter(e => e !== 'NONE' && !(e === 'SAMPLE' && p.list.some(r => r.effect === 'SAMPLE'))).forEach(e => {
+    const b = $('button', { class: 'key', title: S.info[e][1], onclick: () => {
+      const row = { effect: e }; S.effects[e].forEach(([n, lo, hi]) => row[n] = +(lo + (hi - lo) * 0.3).toFixed(3));
+      const si = p.list.findIndex(r => r.effect === 'SAMPLE'); insertRow(si < 0 ? p.list.length : si, row); status(`added ${fname(e).toLowerCase()}`, 'ok'); } },
+      $('i', { class: 'sw', style: `--c:${FXC[e]}` }), fname(e));
+    if (S.once.includes(e) && p.list.some(r => r.effect === e)) { b.disabled = true; b.title = `${fname(e)} is already in this slot (only one allowed)`; }
+    box.append(b);
+  });
+  return box;
+}
+
+function modEl(p, k) {
+  const [title, help] = S.mods[k], m = p[k];
+  const on = $('input', { type: 'checkbox', 'aria-label': title + ' on' }); on.checked = !!m;
+  on.onchange = () => { if (on.checked) { let r = p.list.findIndex(x => x.effect !== 'NONE' && x.effect !== 'SAMPLE'); r = Math.max(r, 0);
+      p[k] = { row: r, param: names(p.list[r].effect)[0], depth: 0.3 }; if (k === 'lfo') Object.assign(p[k], { shape: 'sine', speed: 2, phase: 0 }); } else delete p[k]; render(); };
+  const box = $('section', { class: 'ctrl' + (m ? '' : ' off') }, $('div', { class: 'ctrl-h' }, $('b', { text: title }), $('label', { class: 'sw-t' }, on, $('i'))), $('p', { text: help }));
+  if (!m) return box;
+  const opts = []; p.list.forEach((r, i) => { if (r.effect === 'NONE' || r.effect === 'SAMPLE') return; names(r.effect).forEach(n => opts.push([`${i}:${n}`, `${i + 1} ${fname(r.effect)} → ${plabel(r.effect, n)}`])); });
+  const sel = typeof m.param === 'number' ? `${m.row}:#${m.param}` : `${m.row}:${m.param}`;
+  const dial = $('select', { 'aria-label': title + ': which dial' }, ...opts.map(([v, t]) => $('option', { value: v, text: t })));
+  if (!opts.some(o => o[0] === sel)) dial.prepend($('option', { value: sel, text: `factory setting (${fname(p.list[m.row]?.effect || 'NONE')} #${m.param})` }));
+  dial.value = sel;
+  dial.onchange = () => { const [r, n] = dial.value.split(':'); m.row = +r; m.param = n.startsWith('#') ? +n.slice(1) : n; markTab(); };
+  const num = (key, step, label) => { const x = $('input', { type: 'number', step, 'aria-label': label }); x.value = m[key]; x.onchange = () => { if (isFinite(+x.value)) { m[key] = +x.value; markTab(); } }; return x; };
+  box.append($('div', { class: 'row' }, $('span', { class: 'cap', text: 'moves' }), dial),
+    $('div', { class: 'row' }, $('span', { class: 'cap', text: 'how far' }), num('depth', 0.05, title + ' how far'), $('span', { class: 'hint', text: 'minus = turns it down instead' })));
+  if (k === 'lfo') {
+    const shapes = $('div', { class: 'shapes' });
+    [['sine', 'smooth'], ['square', 'on / off'], ['sawtooth', 'ramp'], ['random', 'jittery']].forEach(([v, t]) => {
+      const b = $('button', { class: 'key' + (m.shape === v ? ' on' : ''), title: t, 'aria-label': t, 'aria-pressed': m.shape === v, onclick: () => { m.shape = v; render(); } }); b.append(icon(v)); shapes.append(b); });
+    box.append($('div', { class: 'row' }, $('span', { class: 'cap', text: 'shape' }), shapes, $('span', { class: 'hint', text: { sine: 'smooth', square: 'on / off', sawtooth: 'ramp', random: 'jittery' }[m.shape] })),
+      $('div', { class: 'row' }, $('span', { class: 'cap', text: 'speed' }), num('speed', 0.1, 'wobble speed'), $('span', { class: 'hint', text: 'higher = faster' })));
+  }
+  return box;
+}
+
+// waveform on the display: white = your recording, orange = with the effect; a playhead runs while it plays
+let shown = null, playInfo = null;
+function drawWave(prog = -1) {
+  const c = document.getElementById('wave'); if (!c) return;
+  const w = c.clientWidth, h = c.clientHeight, dpr = devicePixelRatio || 1; c.width = w * dpr; c.height = h * dpr;
+  const g = c.getContext('2d'); g.scale(dpr, dpr); g.clearRect(0, 0, w, h);
+  const s = shown || (REC && { buf: REC, kind: 'orig' }); if (!s) return;
+  const x = s.buf.L, step = x.length / w, col = s.kind === 'fx' ? '#ff5a1f' : '#f1f2f2';
+  for (let i = 0; i < w; i += 2) { let mx = 0; for (let j = Math.floor(i * step); j < Math.min(x.length, (i + 2) * step); j += 4) mx = Math.max(mx, Math.abs(x[j]));
+    const bh = Math.max(1, mx * (h - 8)); g.fillStyle = prog >= 0 && i / w <= prog ? col : prog >= 0 ? '#3a3a40' : col; g.globalAlpha = prog >= 0 ? 1 : 0.85;
+    g.fillRect(i, (h - bh) / 2, 1.2, bh); }
+  if (prog >= 0) { g.fillStyle = '#fff'; g.fillRect(prog * w, 0, 1, h); }
+}
+function play(s, kind = 'fx') {
+  const c = ctx(); if (playing) try { playing.stop(); } catch (e) {}
+  const b = c.createBuffer(2, s.L.length, s.sr); b.getChannelData(0).set(s.L); b.getChannelData(1).set(s.R);
+  const src = c.createBufferSource(); src.buffer = b; src.connect(c.destination); src.start(); playing = src;
+  shown = { buf: s, kind }; playInfo = { t0: c.currentTime, dur: s.L.length / s.sr, src };
+  const tick = () => { if (!playInfo || playInfo.src !== src) return; const pr = (c.currentTime - playInfo.t0) / playInfo.dur;
+    if (pr >= 1) { playInfo = null; drawWave(); return; } drawWave(pr); requestAnimationFrame(tick); };
+  requestAnimationFrame(tick);
+}
+addEventListener('resize', () => drawWave());
+
+// ---------- hear it on the Mac: record your voice, play it through a rough simulation of the slot ----------
+// Not the mic's real DSP: each effect is rebuilt from what its dials describe. Cutoff dials (0..1) map to 20 Hz..20 kHz.
+let AC = null, REC = null, mediaRec = null, squeeze = 0, shake = 0, playing = null;
+const ctx = () => AC || (AC = new (window.AudioContext || window.webkitAudioContext)());
+const hz = c => 20 * Math.pow(1000, Math.max(0, Math.min(1, c)));
+const pseudo = k => { const x = Math.sin(k * 12.9898 + 78.233) * 43758.5453; return 2 * (x - Math.floor(x)) - 1; };
+const blank = (sr, n) => ({ sr, L: new Float32Array(n), R: new Float32Array(n) });
+const pad = (x, n) => { const y = new Float32Array(n); y.set(x.subarray(0, Math.min(x.length, n))); return y; };
+const peak = s => { let m = 0; for (const x of [s.L, s.R]) for (let i = 0; i < x.length; i++) { const a = Math.abs(x[i]); if (a > m) m = a; } return m; };
+function scale(s, g) { for (const x of [s.L, s.R]) for (let i = 0; i < x.length; i++) x[i] *= g; return s; }
+function trimTail(s, minLen) { let last = minLen - 1; for (const x of [s.L, s.R]) for (let i = x.length - 1; i > last; i--) if (Math.abs(x[i]) > 1e-4) { last = i; break; }
+  return { sr: s.sr, L: s.L.slice(0, last + 1), R: s.R.slice(0, last + 1) }; }
+
+// which squeeze / shake / wobble settings point at row i, by dial name
+function modsFor(p, i) {
+  const out = {}, names = S.effects[p.list[i].effect].map(x => x[0]);
+  for (const k of ['handle', 'shake', 'lfo']) { const m = p[k]; if (!m || m.row !== i || m.target === 'lfo') continue;
+    const n = typeof m.param === 'number' ? names[m.param] : m.param; if (n) (out[n] = out[n] || []).push(Object.assign({ kind: k }, m)); }
+  return out;
+}
+// value of a dial at time t (seconds) after squeeze, shake and wobble, kept inside the dial's range
+function paramFn(p, i) {
+  const e = p.list[i], M = modsFor(p, i), rng = {};
+  S.effects[e.effect].forEach(([n, lo, hi]) => rng[n] = [lo, hi]);
+  return (n, t) => {
+    let v = e[n] ?? (rng[n] ? rng[n][0] : 0);
+    for (const m of (M[n] || [])) {
+      if (m.kind === 'handle') v += m.depth * squeeze;
+      else if (m.kind === 'shake') v += m.depth * shake;
+      else { const ph = ((t * m.speed + (m.phase || 0)) % 1 + 1) % 1;
+        const w = m.shape === 'square' ? (ph < .5 ? 1 : -1) : m.shape === 'sawtooth' ? 2 * ph - 1 : m.shape === 'random' ? pseudo(Math.floor(t * m.speed)) : Math.sin(2 * Math.PI * ph);
+        v += m.depth * w; }
+    }
+    return rng[n] ? Math.max(rng[n][0], Math.min(rng[n][1], v)) : v;
+  };
+}
+
+// The mic's grit doesn't make things louder (A/B on 2026-12-10: more grit = quieter). So the gritty part is scaled to
+// 70% of the input's level instead of tanh's big boost. shortcut: one level for the whole clip, from that one test.
+function dist(s, P) {
+  const sr = s.sr, out = blank(sr, s.L.length), rms = x => Math.sqrt(x.reduce((a, v) => a + v * v, 0) / x.length) || 1e-9;
+  for (const ch of ['L', 'R']) { const x = s[ch], y = out[ch], gr = new Float32Array(x.length), mx = new Float32Array(x.length); let hz1 = 0, lz = 0;
+    for (let b = 0; b < x.length; b += 128) { const t = b / sr, g = 1 + P('amount', t), mix = P('mix', t);
+      const ah = Math.exp(-2 * Math.PI * hz(P('highpass-cutoff', t)) / sr), al = Math.exp(-2 * Math.PI * hz(P('lowpass-cutoff', t)) / sr);
+      for (let n = b; n < Math.min(b + 128, x.length); n++) { hz1 = (1 - ah) * x[n] + ah * hz1; lz = (1 - al) * Math.tanh(g * (x[n] - hz1)) + al * lz; gr[n] = lz; mx[n] = mix; } }
+    const k = 0.7 * rms(x) / rms(gr);
+    for (let n = 0; n < x.length; n++) y[n] = (1 - mx[n]) * x[n] + mx[n] * k * gr[n]; }
+  return out;
+}
+function delay(s, P) {
+  const sr = s.sr, N = s.L.length + Math.ceil(sr * 4), max = Math.ceil(1.2 * sr) + 2, xL = pad(s.L, N), xR = pad(s.R, N), out = blank(sr, N);
+  const bL = new Float32Array(max), bR = new Float32Array(max); let w = 0, lL = 0, lR = 0, hL = 0, hR = 0;
+  for (let b = 0; b < N; b += 128) { const t = b / sr, D = Math.max(1, Math.round(P('time', t) * sr)), fb = P('echo', t) * 0.85, cf = P('cross-feed', t);
+    const wet = P('wet-level', t), dry = P('dry-level', t), bal = P('balance', t), gl = Math.min(1, 2 * (1 - bal)), gr = Math.min(1, 2 * bal);
+    const al = Math.exp(-2 * Math.PI * hz(P('lowpass-cutoff', t)) / sr), ah = Math.exp(-2 * Math.PI * hz(P('highpass-cutoff', t)) / sr);
+    for (let n = b; n < Math.min(b + 128, N); n++) { const r = (w - D + max) % max;
+      lL = (1 - al) * bL[r] + al * lL; lR = (1 - al) * bR[r] + al * lR; hL = (1 - ah) * lL + ah * hL; hR = (1 - ah) * lR + ah * hR;
+      const dl = lL - hL, dr = lR - hR;
+      bL[w] = xL[n] + fb * ((1 - cf) * dl + cf * dr); bR[w] = xR[n] + fb * ((1 - cf) * dr + cf * dl); w = (w + 1) % max;
+      out.L[n] = dry * xL[n] + wet * gl * dl; out.R[n] = dry * xR[n] + wet * gr * dr; } }
+  return trimTail(out, s.L.length);
+}
+async function reverb(s, P) {
+  const sr = s.sr, wet = P('wet-level', 0), dry = P('dry-level', 0), spring = P('spring-mix', 0);
+  const len = Math.ceil(sr * (0.3 + P('time', 0) * 3.7)), N = s.L.length + len;
+  const oc = new (window.OfflineAudioContext || window.webkitOfflineAudioContext)(2, N, sr);
+  const src = oc.createBuffer(2, s.L.length, sr); src.getChannelData(0).set(s.L); src.getChannelData(1).set(s.R);
+  const ir = oc.createBuffer(2, len, sr);
+  for (let c = 0; c < 2; c++) { const d = ir.getChannelData(c); let seed = c * 7919 + 17;
+    for (let n = 0; n < len; n++) { seed = (seed * 16807) % 2147483647; const noise = seed / 1073741823.5 - 1, tt = n / sr, cyc = tt % 0.045;
+      const boing = Math.sin(2 * Math.PI * (300 + 2500 * Math.exp(-cyc * 70)) * tt);   // a chirpy 'spring' bounce every 45 ms
+      d[n] = Math.pow(0.001, n / len) * ((1 - spring) * noise + spring * boing); } }
+  const bs = oc.createBufferSource(); bs.buffer = src;
+  const conv = oc.createConvolver(); conv.normalize = true; conv.buffer = ir;
+  const f = oc.createBiquadFilter(); f.type = 'highpass'; f.frequency.value = hz(P('highpass-cutoff', 0));
+  const gw = oc.createGain(); gw.gain.value = wet * 1.5; const gd = oc.createGain(); gd.gain.value = dry;
+  bs.connect(gd); gd.connect(oc.destination); bs.connect(f); f.connect(conv); conv.connect(gw); gw.connect(oc.destination); bs.start();
+  const r = await oc.startRendering();
+  return trimTail({ sr, L: r.getChannelData(0).slice(), R: r.getChannelData(1).slice() }, s.L.length);
+}
+// pitch shift that keeps timing: stretch time by r with WSOLA (each 21 ms chunk is lined up with the
+// previous one by cross-correlation, so overlaps don't cancel), then play it back r times faster.
+function shiftPitch(x, sr, rAt) {
+  const N = 1024, Hs = 512, tol = 256, win = new Float32Array(N).map((_, j) => 0.5 - 0.5 * Math.cos(2 * Math.PI * j / N));
+  const y = new Float32Array(Math.ceil(x.length / 0.45) + 2 * N);
+  let ip = 0, prev = 0, k = 0;
+  while (ip + N + tol < x.length && k * Hs + N < y.length) {
+    let best = Math.round(ip);
+    if (k > 0) { const nat = prev + Hs; let bestC = -Infinity;
+      for (let d = -tol; d <= tol; d += 2) { const c0 = Math.round(ip) + d; if (c0 < 0 || c0 + N > x.length) continue;
+        let c = 0; for (let j = 0; j < N / 2; j += 2) c += x[c0 + j] * x[nat + j]; if (c > bestC) { bestC = c; best = c0; } } }
+    for (let j = 0; j < N; j++) y[k * Hs + j] += win[j] * x[best + j];   // Hann at 50% overlap sums to 1
+    prev = best; ip += Hs / rAt(ip / sr); k++;   // advance 1/r through the input per output hop: length x r, so playing back at speed r ends in step
+  }
+  const out = new Float32Array(x.length); let pos = 0;
+  for (let n = 0; n < x.length; n++) { const i0 = pos | 0, fr = pos - i0; out[n] = i0 + 1 < y.length ? y[i0] * (1 - fr) + y[i0 + 1] * fr : 0; pos += rAt(n / sr); }
+  return out;
+}
+function harmony(s, P) {
+  const sr = s.sr, mono = s.L.map((v, i) => (v + s.R[i]) / 2), sh = shiftPitch(mono, sr, t => P('pitch', t)), out = blank(sr, s.L.length);
+  for (const ch of ['L', 'R']) for (let n = 0; n < s.L.length; n++) out[ch][n] = P('dry-level', n / sr) * s[ch][n] + sh[n];
+  return out;
+}
+function fft(re, im, inv) {
+  const n = re.length;
+  for (let i = 1, j = 0; i < n; i++) { let bit = n >> 1; for (; j & bit; bit >>= 1) j ^= bit; j ^= bit; if (i < j) { let t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; } }
+  for (let len = 2; len <= n; len <<= 1) { const a = 2 * Math.PI / len * (inv ? 1 : -1), h = len >> 1;
+    for (let k = 0; k < h; k++) { const cr = Math.cos(a * k), ci = Math.sin(a * k);
+      for (let i = k; i < n; i += len) { const j = i + h, vr = re[j] * cr - im[j] * ci, vi = re[j] * ci + im[j] * cr; re[j] = re[i] - vr; im[j] = im[i] - vi; re[i] += vr; im[i] += vi; } } }
+  if (inv) for (let i = 0; i < n; i++) { re[i] /= n; im[i] /= n; }
+}
+function ssb(s, P) {   // frequency shift: analytic signal (FFT) times a rotating phase
+  const sr = s.sr, out = blank(sr, s.L.length);
+  for (const ch of ['L', 'R']) { const x = s[ch]; let M = 1; while (M < x.length) M <<= 1;
+    const re = new Float64Array(M), im = new Float64Array(M); re.set(x); fft(re, im, false);
+    for (let k = 1; k < M / 2; k++) { re[k] *= 2; im[k] *= 2; } for (let k = M / 2 + 1; k < M; k++) { re[k] = 0; im[k] = 0; }
+    fft(re, im, true); let ph = 0;
+    for (let n = 0; n < x.length; n++) { ph += 2 * Math.PI * P('frequency', n / sr) / sr; out[ch][n] = re[n] * Math.cos(ph) - im[n] * Math.sin(ph); } }
+  return out;
+}
+function ring(s, P) {
+  const sr = s.sr, out = blank(sr, s.L.length); let ph = 0;
+  for (let n = 0; n < s.L.length; n++) { const t = n / sr, mix = P('mix', t), m = Math.sin(ph); ph += 2 * Math.PI * P('frequency', t) / sr;
+    out.L[n] = (1 - mix) * s.L[n] + mix * s.L[n] * m; out.R[n] = (1 - mix) * s.R[n] + mix * s.R[n] * m; }
+  return out;
+}
+// peaking boost/cut. shortcut: gain -1..1 is assumed to mean -12..+12 dB (not documented); retune if the mic disagrees
+function peq(s, P) {
+  const sr = s.sr, out = blank(sr, s.L.length);
+  for (const ch of ['L', 'R']) { const x = s[ch], y = out[ch]; let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+    for (let b = 0; b < x.length; b += 64) { const t = b / sr, f0 = Math.min(hz(P('cutoff', t)), sr * 0.45), Q = 0.5 + 4 * P('Q', t), A = Math.pow(10, 12 * P('gain', t) / 40);
+      const w0 = 2 * Math.PI * f0 / sr, cs = Math.cos(w0), al = Math.sin(w0) / (2 * Q), a0 = 1 + al / A;
+      const b0 = (1 + al * A) / a0, b1 = -2 * cs / a0, b2 = (1 - al * A) / a0, a1 = b1, a2 = (1 - al / A) / a0;
+      for (let n = b; n < Math.min(b + 64, x.length); n++) { const v = b0 * x[n] + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2; x2 = x1; x1 = x[n]; y2 = y1; y1 = v; y[n] = v; } } }
+  return out;
+}
+function biquad(s, P, hp) {
+  const sr = s.sr, out = blank(sr, s.L.length);
+  for (const ch of ['L', 'R']) { const x = s[ch], y = out[ch]; let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+    for (let b = 0; b < x.length; b += 64) { const t = b / sr, f0 = Math.min(hz(P('cutoff', t)), sr * 0.45), Q = 0.707 + 10 * P('Q', t);
+      const w0 = 2 * Math.PI * f0 / sr, cs = Math.cos(w0), al = Math.sin(w0) / (2 * Q), a0 = 1 + al;
+      const b0 = (hp ? (1 + cs) : (1 - cs)) / 2 / a0, b1 = (hp ? -(1 + cs) : (1 - cs)) / a0, b2 = b0, a1 = -2 * cs / a0, a2 = (1 - al) / a0;
+      for (let n = b; n < Math.min(b + 64, x.length); n++) { const v = b0 * x[n] + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2; x2 = x1; x1 = x[n]; y2 = y1; y1 = v; y[n] = v; } } }
+  return out;
+}
+// The mic's line out through a small speaker loses the deep end. On 2026-12-10 the user heard pitched-down presets
+// come out quiet and muddy on the mic while the Mac preview (good speakers, volume evened out) was loud and clear.
+// So every preview, the original too, goes through what a small speaker can play: bass below ~180 Hz rolls off
+// steeply (two passes = 24 dB/octave) and the top above ~7 kHz softens. Cutoffs are on hz()'s 0..1 scale.
+const SPK_LOW = Math.log10(180 / 20) / 3, SPK_HIGH = Math.log10(7000 / 20) / 3;
+function speaker(s) {
+  const hp = n => n === 'cutoff' ? SPK_LOW : 0;
+  return biquad(biquad(biquad(s, hp, true), hp, true), n => n === 'cutoff' ? SPK_HIGH : 0, false);
+}
+async function renderChain(p, src) {
+  let s = { sr: src.sr, L: src.L.slice(), R: src.R.slice() };
+  for (let i = 0; i < p.list.length; i++) {
+    const P = paramFn(p, i), e = p.list[i].effect;
+    s = e === 'DIST' ? dist(s, P) : e === 'DELAY' ? delay(s, P) : e === 'REVERB' ? await reverb(s, P) : e === 'HARMONY' ? harmony(s, P)
+      : e === 'SSB' ? ssb(s, P) : e === 'RING' ? ring(s, P) : e === 'LOWPASS' ? biquad(s, P, false) : e === 'HIGHPASS' ? biquad(s, P, true) : e === 'EQUALIZER' ? peq(s, P) : s;   // SAMPLE, NONE: unchanged
+  }
+  const pk = peak(s); if (!isFinite(pk)) throw new Error('the simulation went unstable');
+  return pk > 0.98 ? scale(s, 0.98 / pk) : s;   // real loudness, so presets that come out quiet on the mic sound quiet here too
+}
+
+async function recToggle() {
+  if (mediaRec && mediaRec.state === 'recording') { mediaRec.stop(); return; }
+  if (!navigator.mediaDevices || !window.MediaRecorder) { status('this browser can\'t record here: open the page in Chrome or Safari', 'err'); return; }
+  let stream;
+  try { stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false } }); }
+  catch (e) { status('microphone blocked: allow microphone access for this page in your browser, then press record again', 'err'); return; }
+  ctx();   // create the audio context on this click so playback is allowed later
+  const chunks = []; mediaRec = new MediaRecorder(stream);
+  mediaRec.ondataavailable = e => chunks.push(e.data);
+  mediaRec.onstop = async () => {
+    stream.getTracks().forEach(t => t.stop()); clearTimeout(mediaRec.timer);
+    try { const buf = await ctx().decodeAudioData(await new Blob(chunks).arrayBuffer());
+      const L = buf.getChannelData(0).slice(), R = buf.numberOfChannels > 1 ? buf.getChannelData(1).slice() : L.slice();
+      REC = { sr: buf.sampleRate, L, R }; shown = null; const pk = peak(REC); if (pk > 0) scale(REC, 0.7 / pk);
+      status(`Got ${buf.duration.toFixed(1)} seconds. Press ▶ with effect to hear it.`, 'ok'); }
+    catch (e) { status('couldn\'t read the recording: ' + e.message, 'err'); }
+    render();
+  };
+  mediaRec.start(); mediaRec.timer = setTimeout(() => mediaRec.state === 'recording' && mediaRec.stop(), 10000);
+  status('Recording. Talk now, then press stop (10 seconds max).', 'busy'); render();
+}
+async function previewFx() {
+  status('Working out the effect…', 'busy');
+  try { const t = performance.now(); const out = speaker(await renderChain(P[cur], REC)); play(out, 'fx');
+    status(`Playing ${P[cur].name || 'this slot'} on your Mac. It's an estimate: ▶ try on mic plays the real thing.`, 'ok'); }
+  catch (e) { status('preview failed: ' + e.message, 'err'); }
+}
+
+function surprise() {  // a random recipe, every dial nudged, sometimes one extra cheap effect: always valid, never heavy
+  const r = clone(S.recipes[Math.floor(Math.random() * S.recipes.length)]); delete r.blurb;
+  const jitter = (v, lo, hi, amt) => +Math.max(lo, Math.min(hi, v + (hi - lo) * amt * (Math.random() * 2 - 1))).toFixed(3);
+  r.list.forEach(e => { if (e.effect === 'SAMPLE') return; S.effects[e.effect].forEach(([n, lo, hi]) => { const span = e.effect === 'SSB' || e.effect === 'RING' ? 0.02 : 0.2; e[n] = jitter(e[n] ?? lo, lo, hi, span); }); });
+  const extra = ['RING', 'LOWPASS', 'HIGHPASS'].filter(x => !r.list.some(e => e.effect === x));
+  if (Math.random() < 0.5 && extra.length) { const x = extra[Math.floor(Math.random() * extra.length)], row = { effect: x };
+    S.effects[x].forEach(([n, lo, hi]) => row[n] = x === 'RING' && n === 'frequency' ? +(20 + Math.random() * 180).toFixed(0) : +(lo + (hi - lo) * (0.2 + Math.random() * 0.5)).toFixed(3));
+    r.list.splice(r.list.length - 1, 0, row); }
+  for (const k of ['handle', 'shake']) if (r[k]) r[k].depth = +(r[k].depth * (0.7 + Math.random() * 0.6)).toFixed(3);
+  if (load(r) >= S.heavy) return surprise();
+  r.name = ('MUTANT ' + r.name).slice(0, 16); r.pos = cur; P[cur] = r; render();
+  status(`surprise: a mutated ${r.name.slice(7)} in slot ${lab(cur)}. Press ▶ Try on mic to hear it`);
+}
+
+async function post(url, body) {
+  const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
+  const j = await r.json(); if (!r.ok) throw new Error(j.error); return j.message;
+}
+async function busy(btn, label, fn) { const b = document.getElementById(btn), t = b.textContent; b.disabled = true; b.textContent = label; try { await fn(); } finally { b.disabled = false; b.textContent = t; } }
+document.getElementById('try').onclick = () => busy('try', 'sending…', async () => {
+  try { status(await post('/api/try', { preset: P[cur] }), 'ok'); } catch (e) { status(e.message, 'err'); } });
+document.getElementById('save').onclick = () => busy('save', 'saving…', async () => {
+  if (!confirm('Save all slots to the mic? The current config.json is backed up first.')) return;
+  try { const msg = await post('/api/save', { presets: P }); const keep = cur; await refresh(); cur = keep; render(); status(msg, 'ok'); } catch (e) { status(e.message, 'err'); } });
+document.getElementById('factoryAll').onclick = async () => {
+  if (!confirm('Remove config.json and bank B from the mic? They are backed up first.')) return;
+  try { const msg = await post('/api/factory'); await refresh(); status(msg, 'ok'); } catch (e) { status(e.message, 'err'); } };
+refresh();
+</script></body></html>
+"""
+
+if __name__ == "__main__":
+    port = int(os.environ.get("FXMIC_PORT", "8765"))
+    srv = ThreadingHTTPServer(("127.0.0.1", port), H)
+    url = f"http://127.0.0.1:{port}/"
+    print(f"fx mic preset editor at {url}  (Ctrl-C to quit)")
+    if os.environ.get("FXMIC_NO_BROWSER") != "1":
+        webbrowser.open(url)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass

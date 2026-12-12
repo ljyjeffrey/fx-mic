@@ -1,0 +1,13 @@
+{
+  "pos": 1,
+  "name": "T-REX",
+  "list": [
+    {"effect": "HARMONY", "dry-level": 0.7, "pitch": 0.7},
+    {"effect": "DIST", "amount": 14.0, "highpass-cutoff": 0.15, "lowpass-cutoff": 0.8, "mix": 0.7},
+    {"effect": "REVERB", "dry-level": 1.0, "wet-level": 0.3, "time": 0.85, "spring-mix": 0.0, "highpass-cutoff": 0.2},
+    {"effect": "SAMPLE", "speed": 1.0, "pitch": 0.0, "level": 0.5, "balance": 0.5}
+  ],
+  "handle": {"row": 1, "param": "amount", "depth": 20.0},
+  "shake": {"row": 2, "param": "wet-level", "depth": 0.4},
+  "lfo": {"row": 0, "param": "pitch", "depth": 0.04, "shape": "random", "speed": 8.0, "phase": 0.0}
+}

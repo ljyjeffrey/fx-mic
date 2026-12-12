@@ -1,0 +1,585 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>FX MIC</title>
+<style>
+/* The flyout is drawn as a small TE-style unit: speckled grey plate, a black OP-1 style line-art screen,
+   KO II style keys and slide switches. Dense small print ("micrographics") is part of the look. */
+:root{--plate:#dbd9d4;--ink:#1d1c1f;--mut:#6d6e70;--soft:#bdbdb9;--well:#cfcfcb;
+  --orange:#ff5a1f;--blue:#5b7cfa;--green:#1edc86;--white:#f3f3f1;--red:#f2365c;--salmon:#f4a9a2;--lav:#a9a3f6;--frame:#3b2d4f;--scr:#08080a;--pink:#d4508f;--ochre:#e2a72e;--grey:#a9a9ab;
+  --ease:cubic-bezier(.23,1,.32,1);
+  --sans:"Helvetica Neue",Helvetica,Arial,sans-serif;--mono:ui-monospace,"SF Mono",Menlo,monospace;--thin:"Avenir Next","Helvetica Neue",sans-serif}
+*{box-sizing:border-box}
+html,body{margin:0;background:transparent;overflow:hidden;-webkit-user-select:none;user-select:none;cursor:default;font-family:var(--sans);color:var(--ink)}
+button{font:inherit;color:inherit;cursor:default;padding:0;margin:0;border:0;background:none;-webkit-appearance:none}
+button:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+
+/* ---- the unit ---- */
+.dev{position:relative;width:416px;margin:6px 12px 30px;padding:22px 12px 10px;border-radius:22px;
+  background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='1.1' numOctaves='2' seed='7'/%3E%3CfeColorMatrix values='0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  1.5 0 0 0 -.62'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)' opacity='.38'/%3E%3C/svg%3E"),linear-gradient(#e4e2dd,#d2d0ca);
+  box-shadow:0 0 0 .5px rgba(0,0,0,.5),inset 0 1.5px 0 rgba(255,255,255,.95),inset 0 -3px 0 rgba(0,0,0,.14),0 22px 44px -10px rgba(0,0,0,.5),0 4px 10px rgba(0,0,0,.28);
+  transform-origin:var(--ox,50%) 0;opacity:0;transform:scale(.96) translateY(-6px)}
+.dev.open{opacity:1;transform:none;transition:transform 180ms var(--ease),opacity 120ms var(--ease)}
+.hang{position:absolute;top:7px;left:50%;width:36px;height:7px;margin-left:-18px;border-radius:4px;background:#17171a;box-shadow:inset 0 1px 2px #000,0 1px 0 #fff}
+.screw{position:absolute;width:9px;height:9px;border-radius:50%;background:radial-gradient(circle at 35% 30%,#f7f7f5,#b4b4af);box-shadow:inset 0 0 0 1px rgba(0,0,0,.5),0 1px 0 #fff}
+.screw::after{content:"";position:absolute;left:1.5px;right:1.5px;top:4px;height:1px;background:rgba(0,0,0,.55);transform:rotate(var(--r,35deg))}
+.cap{font:600 7.5px/1.25 var(--mono);letter-spacing:.11em;text-transform:uppercase;color:var(--mut)}
+.cap b{color:var(--ink);font-weight:700}
+
+header{display:flex;align-items:flex-end;gap:10px;height:40px;padding:0 4px 8px 6px}
+.mark{font:300 31px/.8 var(--thin);letter-spacing:.01em}
+.mark sup{font:600 12px/1 var(--sans);color:var(--orange);position:relative;top:-1px;margin-left:2px;vertical-align:top}
+.bars{flex:1;height:18px;margin:0 2px 1px 4px;opacity:.85;background:repeating-linear-gradient(90deg,var(--ink) 0 1px,transparent 1px 3px,var(--ink) 3px 5px,transparent 5px 6px,var(--ink) 6px 7px,transparent 7px 11px);-webkit-mask:linear-gradient(90deg,#000 0 60%,transparent)}
+.lamp{display:inline-block;width:7px;height:7px;border-radius:50%;background:#b3b3ae;box-shadow:inset 0 1px 1px rgba(0,0,0,.45),0 1px 0 #fff;transition:background-color 150ms,box-shadow 150ms}
+.lamp.on{background:var(--c,var(--green));box-shadow:0 0 7px var(--c,var(--green)),inset 0 -1px 1px rgba(0,0,0,.25)}
+.lamp.warn{--c:var(--orange)}
+.conn{display:flex;align-items:center;gap:6px;padding-bottom:2px}
+
+/* ---- keys ----
+   Moulded caps set in a dark tray, each with a raised dome that pushes in. No outlines: every edge is
+   a highlight on the top left and a soft shadow on the bottom right, as on the real thing. */
+.tray{background:#141415;border-radius:9px;padding:3px;gap:3px;box-shadow:inset 0 2px 5px #000,0 1px 0 rgba(255,255,255,.9),0 -1px 0 rgba(0,0,0,.14)}
+.kc{position:relative;border-radius:6px;color:#2b2a2d;background:linear-gradient(#ebe8e3,#dedbd5);
+  --sh:70,60,50;--hl:255,255,255;--hla:.9;--d1:#faf8f5;--d2:#e8e5e0;--d3:#d8d5cf;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.95),inset 0 -1px 0 rgba(0,0,0,.1);transition:filter 150ms}
+.kc::before{content:"";position:absolute;inset:var(--di,5px);border-radius:999px;background:linear-gradient(160deg,var(--d1),var(--d2) 55%,var(--d3));
+  box-shadow:2px 3px 5px rgba(var(--sh),.32),5px 8px 13px rgba(var(--sh),.17),-2px -2px 4px rgba(var(--hl),var(--hla)),inset 0 1px 0 rgba(var(--hl),var(--hla)),inset 0 0 0 rgba(var(--sh),0),inset 0 0 0 rgba(var(--hl),0);
+  transition:box-shadow 130ms var(--ease),transform 130ms var(--ease)}
+.kc>*{position:relative;z-index:1;transition:transform 130ms var(--ease)}
+@media (hover:hover) and (pointer:fine){.kc:not(:disabled):not(.on):hover::before{box-shadow:3px 5px 8px rgba(var(--sh),.28),7px 11px 17px rgba(var(--sh),.15),-2px -2px 5px rgba(var(--hl),var(--hla)),inset 0 1px 0 rgba(var(--hl),var(--hla)),inset 0 0 0 rgba(var(--sh),0),inset 0 0 0 rgba(var(--hl),0)}
+  .kc:not(:disabled):hover{filter:brightness(1.025)}}
+/* pushed in: the dome turns into a dish (same six shadows, so the change is animated, not swapped) */
+.kc:not(:disabled):active::before,.kc.on::before{transform:scale(.975);background:linear-gradient(160deg,var(--d3),var(--d2) 60%,var(--d1));
+  box-shadow:0 0 0 rgba(var(--sh),0),0 0 0 rgba(var(--sh),0),0 0 0 rgba(var(--hl),0),inset 0 0 0 rgba(var(--hl),0),inset 2px 3px 6px rgba(var(--sh),.34),inset -2px -2px 4px rgba(var(--hl),var(--hla))}
+.kc:not(:disabled):active>*,.kc.on>*{transform:translateY(1px)}
+.kc:disabled{color:rgba(43,42,45,.36)}
+.kc:disabled::before{background:none;box-shadow:none}
+.kc.dark{color:#f1efeb;background:linear-gradient(#403f43,#2e2d31);--sh:0,0,0;--hl:150,148,156;--hla:.3;--d1:#5a595f;--d2:#3d3c40;--d3:#2a292c;box-shadow:inset 0 1px 0 rgba(255,255,255,.16),inset 0 -1px 0 rgba(0,0,0,.4)}
+.kc.orange{color:#fff;background:linear-gradient(#ff6f3a,#ee4b14);--sh:120,34,0;--hl:255,188,150;--hla:.6;--d1:#ff9166;--d2:#fb6129;--d3:#e6450d;box-shadow:inset 0 1px 0 rgba(255,255,255,.45),inset 0 -1px 0 rgba(0,0,0,.18)}
+.kc.orange:disabled{color:rgba(43,42,45,.42);background:linear-gradient(#ebe8e3,#dedbd5);box-shadow:inset 0 1px 0 rgba(255,255,255,.95),inset 0 -1px 0 rgba(0,0,0,.1)}
+.kc.dark:disabled{color:#7c7a80}
+.solo{box-shadow:inset 0 1px 0 rgba(255,255,255,.95),inset 0 -1px 0 rgba(0,0,0,.1),0 0 0 3px #141415,0 1px 0 3.5px rgba(255,255,255,.9)}
+.modes{display:grid;grid-template-columns:repeat(3,1fr)}
+.mode{height:46px;display:flex;align-items:center;gap:5px;padding:0 0 0 13px;text-align:left}
+.mode svg{flex:none;width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+.mode .lamp{position:absolute;z-index:1;right:11px;top:50%;margin-top:-2.5px;width:5px;height:5px}
+.mode span{font:700 8px/1 var(--mono);letter-spacing:.08em;white-space:nowrap}
+.mode.on .lamp{background:var(--c);box-shadow:0 0 7px var(--c),inset 0 -1px 1px rgba(0,0,0,.25)}
+
+/* ---- panes ---- */
+.pane{display:none;height:492px;margin-top:10px}
+.pane.on{display:block}
+@starting-style{.pane.on{opacity:0}}
+.pane.on{opacity:1;transition:opacity 140ms var(--ease)}
+.screen{position:relative;margin:5px;border-radius:9px;background:var(--scr);overflow:hidden;color:#fff;
+  box-shadow:0 0 0 4px #1a1a1c,0 -1px 1px 4px rgba(0,0,0,.5),0 1.5px 0 4.5px rgba(255,255,255,.85),inset 0 0 28px rgba(90,70,170,.14)}
+.screen::after{content:"";position:absolute;inset:0;pointer-events:none;border-radius:inherit;background:linear-gradient(158deg,rgba(255,255,255,.07),transparent 28%)}
+.screen svg{display:block}
+.ln *{fill:none;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+.ln .t{font:500 7px/1 var(--mono);letter-spacing:.14em;text-transform:uppercase;stroke:none;fill:#5a5170}
+.ln .big{font:200 24px/1 var(--thin);stroke:none;fill:var(--c,#fff)}
+
+/* the mic drawing */
+.mic .grille{stroke:var(--lav)}
+.mic .dot{stroke:none;fill:#2e2a49} .mic .dot.rim{opacity:.6}
+.mic .strip{stroke:#5b5680}
+.mic .led{stroke:none;fill:#2e2a49;transition:fill 120ms}
+.mic .led.on{fill:var(--orange)} .mic .led.sm.on{fill:#fff}
+.mic .body{stroke:#e4e4ea} .mic .scr{stroke:#77778a} .mic .cable{stroke:#77778a}
+.mic .wm{font:200 19px/1 var(--thin);fill:#f1f1f4;stroke:none} .mic .wmfx{font:400 9.5px/1 var(--sans);fill:var(--orange);stroke:none}
+.p{color:var(--c)} .p .s{stroke:currentColor;fill:color-mix(in srgb,currentColor 12%,transparent);transition:fill 120ms}
+.p .btn{transition:transform 90ms var(--ease),fill 120ms}
+.p.hot .s{filter:drop-shadow(0 0 4px currentColor);fill:color-mix(in srgb,currentColor 32%,transparent)}
+.p.live .s{fill:currentColor} .p.live .btn{transform:translateX(-3.5px)}
+.p .arc{stroke:currentColor;opacity:.35;transition:opacity 120ms} .p.hot .arc,.p.live .arc{opacity:1}
+.lead{stroke:var(--c);opacity:.55;transition:opacity 120ms} .lead.hot{opacity:1}
+.lead circle{fill:var(--c);stroke:none}
+.off .mic,.off .lead{opacity:.32}
+
+/* a mapping box: label + the key it types */
+.co{position:absolute;width:88px;height:60px;padding:6px 7px 0;border:1.5px solid var(--frame);border-radius:3px;text-align:left;color:var(--c);
+  transition:transform 120ms var(--ease),border-color 120ms,background-color 120ms}
+.co .l{display:flex;justify-content:space-between;font:600 7.5px/1 var(--mono);letter-spacing:.12em}
+.co .l i{font-style:normal;color:#6b6480}
+.co .v{display:block;margin-top:8px;font:200 25px/1 var(--thin);color:#fff;white-space:nowrap}
+.co .v.m{font-size:19px;margin-top:11px} .co .v.s{font-size:14px;margin-top:14px;font-weight:300}
+.co .v.none{color:#5a5170}
+.co .g{position:absolute;left:-1.5px;bottom:-1.5px;height:2.5px;width:0;background:var(--c);transition:width 60ms linear}
+@media (hover:hover) and (pointer:fine){.co:hover{border-color:var(--c);background:color-mix(in srgb,var(--c) 9%,transparent)}}
+.co:active{transform:scale(.97)}
+.co.live{background:var(--c);border-color:var(--c);color:#000} .co.live .v,.co.live .l i{color:#000}
+.co.rec{border-color:var(--c);background:color-mix(in srgb,var(--c) 16%,transparent)}
+.co.rec .v{font:600 9px/1.3 var(--mono);letter-spacing:.1em;color:var(--c);margin-top:9px;white-space:normal;animation:blink 1s steps(2,jump-none) infinite}
+@keyframes blink{to{opacity:.25}}
+.top{position:absolute;left:0;right:0;top:0;height:34px;display:flex;align-items:center;gap:9px;padding:0 12px;border-bottom:1.5px solid var(--frame)}
+.top .slotn{font:200 22px/1 var(--thin);color:var(--blue)} .top .name{font:300 13px/1 var(--thin);letter-spacing:.14em;text-transform:uppercase}
+.top .r{margin-left:auto;display:flex;gap:12px;font:600 7.5px/1 var(--mono);letter-spacing:.13em;color:#7d769a}
+.top .r b{color:var(--green);font-weight:600} .top .r b.no{color:var(--red)}
+.bot{position:absolute;left:0;right:0;bottom:0;height:30px;display:flex;align-items:center;gap:10px;padding:0 12px;white-space:nowrap;background:var(--scr);border-top:1.5px solid var(--frame);font:600 7.5px/1.3 var(--mono);letter-spacing:.13em;color:#7d769a;text-transform:uppercase}
+.bot button{color:var(--red);font:inherit;letter-spacing:inherit;text-transform:inherit;text-align:left}
+@media (hover:hover) and (pointer:fine){.bot button:hover{color:#fff}}
+.gauges{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:9px 5px 0}
+.gauge{display:grid;grid-template-columns:1fr auto;row-gap:4px}
+.gauge .cap:nth-child(2){color:var(--ink)}
+.segs{grid-column:1/3;position:relative;display:flex;justify-content:space-between;padding:5px 7px;border-radius:5px;background:#101012;box-shadow:inset 0 1px 3px #000,0 1px 0 #fff}
+.segs i{width:4.5px;height:12px;border-radius:1px;background:#2a2a30} .segs i.on{background:var(--c);box-shadow:0 0 5px var(--c)} .segs i.on.hi{background:var(--red);box-shadow:0 0 5px var(--red)}
+#gSq::after{content:"";position:absolute;left:50%;top:1px;bottom:1px;width:1px;background:#fff;opacity:.55}
+
+/* slide switches */
+.deck{display:grid;grid-template-columns:1fr 1fr 1fr 92px;gap:8px;margin-top:11px;padding:0 5px}
+.sw{display:flex;flex-direction:column;gap:6px}
+.sw .cap{display:flex;align-items:center;gap:6px;color:var(--ink)}
+.track{position:relative;flex:none;width:68px;height:30px;border-radius:8px;background:linear-gradient(#0e0e0f,#1d1d1f);box-shadow:inset 0 2px 5px #000,inset 0 -1px 0 rgba(255,255,255,.06),0 1px 0 rgba(255,255,255,.9)}
+.track::before,.track::after{position:absolute;top:10px;font:700 7px/10px var(--mono);letter-spacing:.08em;color:#5f5f66}
+.track::before{content:"OFF";right:8px} .track::after{content:"ON";left:9px;color:var(--green)}
+.knob{position:absolute;z-index:1;left:3px;top:3px;width:32px;height:24px;border-radius:6px;background:linear-gradient(160deg,#fbf9f6,#e6e3de 55%,#d2cfc9);
+  box-shadow:0 1px 1px rgba(0,0,0,.8),1px 3px 6px rgba(0,0,0,.55),inset 0 1px 0 #fff,inset 0 -2px 2px rgba(70,60,50,.16);transition:transform 170ms var(--ease),filter 150ms}
+.knob::after{content:"";position:absolute;left:10px;top:6px;width:12px;height:12px;background:repeating-linear-gradient(90deg,rgba(60,50,40,.34) 0 1px,rgba(255,255,255,.95) 1px 2px,transparent 2px 4px)}
+.track[aria-checked=true] .knob{transform:translateX(30px)}
+@media (hover:hover) and (pointer:fine){.track:hover .knob{filter:brightness(1.06)}}
+.track:active .knob{transform:translateX(4px) scaleX(.94)} .track[aria-checked=true]:active .knob{transform:translateX(26px) scaleX(.94)}
+.track.busy{pointer-events:none;opacity:.6}
+.sw small{font:500 9.5px/1.2 var(--sans);color:var(--mut);max-width:90px}
+.wispr{height:46px;margin-top:15px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px}
+.wispr b{font:700 10px/1 var(--mono);letter-spacing:.14em} .wispr span{font:500 9px/1 var(--sans);color:var(--mut)}
+
+/* sounds */
+/* sounds: the two banks, and one sound open for editing under them */
+#sscreen,#ed{display:none}
+#psnd.edit #bscreen,#psnd.edit #how{display:none} #psnd.edit #sscreen{display:block}
+#psnd.edit.on{display:flex;flex-direction:column} #psnd.edit>*{flex:none}
+#psnd.edit #ed{display:block;flex:1;min-height:0;width:100%;margin-top:4px;border:0;background:transparent}
+#sname{flex:1;min-width:0;max-width:170px;padding:3px 0 2px;border:0;border-bottom:1px dashed var(--frame);border-radius:0;background:none;color:#fff;font:300 13px/1 var(--thin);letter-spacing:.14em;text-transform:uppercase;-webkit-user-select:text;user-select:text;cursor:text}
+#sname:focus{outline:none;border-bottom-color:var(--orange)}
+.top .r{align-items:center} .top .r b.mid{color:var(--ochre)}
+#sdone{padding:5px 7px;border-radius:3px;color:#fff;font:inherit;letter-spacing:inherit;box-shadow:inset 0 0 0 1.5px var(--frame);transition:transform 130ms var(--ease)} #sdone:active{transform:scale(.97)}
+#schain{position:absolute;left:12px;right:12px;top:44px;display:flex;align-items:flex-start;font:600 7.5px/1 var(--mono);letter-spacing:.13em;color:#7d769a}
+#schain>span{margin-top:14px} #schain .w{flex:1 1 6px;min-width:3px;max-width:18px;height:1.5px;margin:17px 3px 0;background:var(--frame)}
+.tl{flex:0 1 38px;min-width:0;display:flex;flex-direction:column;align-items:center;gap:5px}
+.tl i{width:100%;max-width:36px;aspect-ratio:1;border-radius:5px;display:grid;place-items:center;background:var(--c);color:#0f0e12;box-shadow:inset 0 1px 0 rgba(255,255,255,.45),inset 0 -2px 0 rgba(0,0,0,.2);transition:transform 130ms var(--ease)}
+.tl:active i{transform:scale(.95)} .tl svg{width:62%;height:auto}
+.tl span{white-space:nowrap;font-size:6.5px;letter-spacing:.08em;text-transform:uppercase} #schain.many .tl span{max-width:100%;overflow:hidden;text-overflow:ellipsis}
+.cells{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));margin:9px 2px 0}
+.cell{--di:3px;height:40px;display:grid;grid-template-columns:auto minmax(0,1fr);align-content:center;align-items:center;gap:5px 4px;padding:0 8px;text-align:left;font:700 8px/1 var(--mono);letter-spacing:.08em;white-space:nowrap;overflow:hidden}
+.cell span{font:500 9.5px/1 var(--sans);letter-spacing:0;opacity:.75;overflow:hidden;text-overflow:ellipsis;text-transform:uppercase}
+.cell.on span{opacity:1} .cell.live span{padding-right:9px}
+.cell span{grid-column:1/3} .cell .gl{display:flex;gap:2.5px;height:11px;overflow:hidden}
+.gl i{flex:0 1 14px;min-width:9px;border-radius:2.5px;display:grid;place-items:center;background:var(--c);color:#0f0e12;box-shadow:inset 0 1px 0 rgba(255,255,255,.4),0 1px 1px rgba(60,40,30,.35)}
+.gl svg{width:9px;height:8px;stroke-width:2.6}
+.cell.live::after{content:"";position:absolute;z-index:1;right:8px;top:9px;width:5px;height:5px;border-radius:50%;background:var(--orange);box-shadow:0 0 6px var(--orange)}
+.cells.four .cell:nth-child(n+5){color:rgba(43,42,45,.32)} .cells.four .cell:nth-child(n+5)::before{background:none;box-shadow:none} .cells.four .cell:nth-child(n+5) .gl{opacity:.3}
+.guide{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin:10px 5px 0}
+.fig{border-radius:6px;background:linear-gradient(#efede9,#e7e5e0);overflow:hidden;box-shadow:inset 0 1px 3px rgba(60,50,40,.34),inset 0 0 0 .5px rgba(60,50,40,.2),0 1px 0 rgba(255,255,255,.9)}
+.fig h4{margin:0;padding:5px 7px 4px;border-bottom:1px solid rgba(60,50,40,.14);font:700 7.5px/1 var(--mono);letter-spacing:.12em;color:var(--mut);display:flex;justify-content:space-between}
+.fig svg{display:block;width:100%;height:54px} .fig svg *{fill:none;stroke:#3a393d;stroke-width:1.3;stroke-linecap:round;stroke-linejoin:round}
+.fig p{margin:0;padding:5px 7px 7px;border-top:1px solid rgba(60,50,40,.1);font:500 9.5px/1.25 var(--sans)}
+.fig .or{stroke:none;fill:var(--orange);filter:drop-shadow(0 1.5px 1px rgba(120,34,0,.45))} .fig .ink{fill:#3a393d} .fig .dim{stroke:#b9b6b0}
+.row{display:flex;align-items:center;gap:12px;margin:12px 5px 0}
+.row p{margin:0;font:500 10.5px/1.3 var(--sans);color:var(--mut)} .row p b{color:var(--ink)}
+/* the three little loops (explanations, only running while the BANKS pane is open) */
+.a-tap{animation:tap 1s var(--ease) infinite} @keyframes tap{0%,18%,100%{transform:translateY(0)}6%,12%{transform:translateY(3px)}}
+.a-step{animation:step 5s steps(5,jump-none) infinite} @keyframes step{to{transform:translateX(64px)}}
+.a-hold{animation:hold 4s var(--ease) infinite} @keyframes hold{0%,8%{transform:translateY(0)}12%,42%{transform:translateY(3px)}46%,100%{transform:translateY(0)}}
+.a-fill{animation:fill 4s linear infinite;transform-origin:0 0} @keyframes fill{0%,12%{transform:scaleX(0)}42%,60%{transform:scaleX(1)}61%,100%{transform:scaleX(0)}}
+.a-flipa{animation:flipa 8s steps(1) infinite} @keyframes flipa{0%{opacity:1}5.5%{opacity:0}55.5%{opacity:1}}
+.a-flipb{animation:flipb 8s steps(1) infinite} @keyframes flipb{0%{opacity:0}5.5%{opacity:1}55.5%{opacity:0}}
+.a-b1{animation:b1 4s steps(1) infinite} @keyframes b1{0%,12%{fill:#fff}6%{fill:var(--orange)}}
+.a-b2{animation:b2 4s steps(1) infinite} @keyframes b2{0%,12%,24%{fill:#fff}6%,18%{fill:var(--orange)}}
+.pane:not(.on) [class*="a-"]{animation:none}
+
+/* usb mic */
+.fields{position:absolute;left:158px;top:48px;right:12px;display:grid;grid-template-columns:1fr 1fr;border:1.5px solid var(--frame);border-radius:3px}
+.fields div{padding:6px 7px 8px;min-height:58px;border-right:1.5px solid var(--frame);border-bottom:1.5px solid var(--frame)}
+.fields div:nth-child(2n){border-right:0} .fields div:nth-last-child(-n+2){border-bottom:0}
+.fields small{display:block;font:600 7px/1 var(--mono);letter-spacing:.13em;color:#7d769a}
+.fields b{display:block;margin-top:9px;font:200 19px/1 var(--thin);letter-spacing:.02em;white-space:nowrap}
+.fields b.s{font-size:13px;font-weight:300;margin-top:13px}
+.ok{color:var(--green)} .no{color:var(--salmon)} .dimt{color:#5a5170}
+.note{position:absolute;left:158px;right:12px;top:262px;margin:0;font:500 7.5px/1.5 var(--mono);letter-spacing:.11em;color:#7d769a;text-transform:uppercase}
+.steps{position:absolute;left:158px;right:12px;top:48px;display:grid;gap:7px}
+.step{display:grid;grid-template-columns:20px 1fr;gap:8px;align-items:start;padding:7px 8px;border:1.5px solid var(--frame);border-radius:3px;font:400 11px/1.3 var(--sans);color:#cfcbe0;transition:border-color 150ms,background-color 150ms}
+.step i{font:200 20px/.9 var(--thin);font-style:normal;color:#7d769a}
+.step.now{border-color:var(--orange);background:rgba(255,90,31,.1);color:#fff} .step.now i{color:var(--orange)}
+.step.ok{border-color:#1f5b41;color:#8fd8b6} .step.ok i{color:var(--green)}
+.carry{position:absolute;left:158px;right:12px;top:184px}
+.carry small{display:block;margin-bottom:6px;font:600 7px/1 var(--mono);letter-spacing:.13em;color:#7d769a}
+.carry div{display:grid;grid-template-columns:repeat(3,1fr);gap:5px}
+.carry span{display:flex;align-items:center;gap:5px;padding:7px 6px;border:1.5px solid var(--frame);border-radius:3px;font:600 7.5px/1 var(--mono);letter-spacing:.1em;color:#5a5170}
+.carry span i{width:6px;height:6px;border-radius:50%;background:#2a2440}
+.carry span.on{color:#fff} .carry span.on i{background:var(--green);box-shadow:0 0 6px var(--green)}
+.prog{position:absolute;left:12px;right:12px;bottom:40px;height:4px;background:#241d38}
+.prog i{display:block;height:100%;width:0;background:var(--green);transition:width 300ms linear}
+.fwmsg{position:absolute;left:12px;right:12px;bottom:52px;font:400 11.5px/1.35 var(--sans);color:#fff}
+.fwkeys{display:grid;grid-template-columns:1fr 1fr 1fr;margin:11px 2px 0}
+.fwkeys .kc{height:50px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px}
+.fwkeys .kc[hidden]{display:none}
+.fwkeys b{font:700 9.5px/1 var(--mono);letter-spacing:.13em} .fwkeys span{font:500 9px/1 var(--sans);opacity:.7}
+.blurb{margin:11px 6px 0;font:500 10.5px/1.35 var(--sans);color:var(--mut)} .blurb b{color:var(--ink)}
+.pulse{animation:pulse 1.1s var(--ease) infinite;transform-box:fill-box;transform-origin:center} @keyframes pulse{0%{transform:scale(.6);opacity:1}100%{transform:scale(2.6);opacity:0}}
+
+footer{display:flex;align-items:center;gap:8px;height:30px;margin-top:8px;padding:0 5px}
+footer .mini{width:34px;height:16px;border-radius:4px} footer .mini .knob{width:15px;height:12px;left:2px;top:2px;border-radius:3px} footer .mini .knob::after,footer .mini::before,footer .mini::after{display:none}
+footer .mini[aria-checked=true] .knob{transform:translateX(15px)} footer .mini:active .knob{transform:translateX(2px)} footer .mini[aria-checked=true]:active .knob{transform:translateX(13px)}
+#hint{flex:1;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rnd{--di:0px;width:26px;height:26px;display:grid;place-items:center;border-radius:50%;background:none;box-shadow:none}
+.rnd svg{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+@media (prefers-reduced-motion:reduce){*{animation:none!important}.dev,.dev.open{transform:none;transition:opacity 120ms}.kc::before,.kc>*,.knob,.co{transition-duration:0ms}.kc:active::before,.kc.on::before{transform:none}}
+</style></head><body>
+<div class="dev" id="dev">
+  <i class="hang"></i>
+  <i class="screw" style="left:9px;top:9px"></i><i class="screw" style="right:9px;top:9px;--r:-20deg"></i>
+  <i class="screw" style="left:9px;bottom:9px;--r:80deg"></i><i class="screw" style="right:9px;bottom:9px;--r:10deg"></i>
+  <header>
+    <div class="mark">MIC<sup>FX</sup></div>
+    <div class="cap">EP–2350 · COMPANION<br>SER <b id="ser">––––––</b><br>FW <b id="fwv">–.–.–</b></div>
+    <i class="bars"></i>
+    <div class="conn"><span class="cap" id="connTxt">NO MIC</span><i class="lamp" id="connLed"></i></div>
+  </header>
+  <nav class="modes tray" id="modes">
+    <button class="kc mode" data-mode="keys" style="--c:var(--blue)"><svg viewBox="0 0 20 20"><rect x="2.5" y="3.5" width="15" height="13" rx="2.5"/><rect x="6" y="6.5" width="8" height="6" rx="1.2"/></svg><i class="lamp"></i><span>KEYS</span></button>
+    <button class="kc mode" data-mode="sounds" style="--c:var(--green)"><svg viewBox="0 0 20 20"><path d="M2 10h2.5l2-6 3 12 3-9 2 5 1.2-2H18"/></svg><i class="lamp"></i><span>SOUNDS</span></button>
+    <button class="kc mode" data-mode="usb" style="--c:var(--orange)"><svg viewBox="0 0 20 20"><rect x="6" y="2.5" width="8" height="6" rx="1"/><path d="M4.5 8.5h11v4a4 4 0 0 1-4 4h-3a4 4 0 0 1-4-4zM10 16.5V19M8.6 5.2v.6M11.4 5.2v.6"/></svg><i class="lamp"></i><span>USB MIC</span></button>
+  </nav>
+
+  <section class="pane" data-pane="keys">
+    <div class="screen" id="kscreen" style="height:350px">
+      <svg width="382" height="350" viewBox="0 0 382 350" class="ln" id="ksvg"></svg>
+      <div class="top"><span class="slotn" id="kslot">––</span><span class="name" id="kname">no mic</span>
+        <span class="r"><span>SAMPLE <b id="ksam" style="color:#fff">–</b></span><span>KEYS <b id="kptt">ON</b></span></span></div>
+      <div id="cos"></div>
+      <div class="bot"><span id="khint"></span></div>
+    </div>
+    <div class="deck">
+      <div class="sw"><span class="cap"><i class="lamp" id="l-ptt"></i>KEYS</span><button class="track" role="switch" data-key="ptt" aria-label="Keys"><i class="knob"></i></button><small>The mic types the keys above.</small></div>
+      <div class="sw"><span class="cap"><i class="lamp" id="l-speaker"></i>SPEAKER</span><button class="track" role="switch" data-key="speaker" aria-label="Mac as speaker"><i class="knob"></i></button><small>Hear the mic on this Mac.</small></div>
+      <div class="sw"><span class="cap"><i class="lamp" id="l-sfx"></i>BTN SOUND</span><button class="track" role="switch" data-key="sfx" aria-label="Play button sound"><i class="knob"></i></button><small>Play button plays its sample.</small></div>
+      <button class="kc wispr solo" id="wispr" title="Handle = fn, play button = return, the rest off"><b>WISPR</b><span>default keys</span></button>
+    </div>
+    <div class="gauges">
+      <div class="gauge" style="--c:var(--orange)"><span class="cap">SQUEEZE · key at the line</span><span class="cap" id="gSqT">0%</span><div class="segs" id="gSq"></div></div>
+      <div class="gauge" style="--c:var(--green)"><span class="cap">MIC LEVEL</span><span class="cap" id="gLvT">SPEAKER OFF</span><div class="segs" id="gLv"></div></div>
+    </div>
+  </section>
+
+  <section class="pane" data-pane="sounds" id="psnd">
+    <div class="screen" id="bscreen" style="height:214px"></div>
+    <div class="screen" id="sscreen" style="height:104px">
+      <div class="top"><span class="slotn" id="sslot">A1</span><input class="name" id="sname" maxlength="16" spellcheck="false" aria-label="Sound name">
+        <span class="r"><span>LOAD <b id="sload">–</b></span><button id="sdone" title="Back to the two banks">DONE</button></span></div>
+      <div id="schain"></div>
+    </div>
+    <div class="cells tray" id="cells"></div>
+    <div id="how">
+    <div class="guide">
+      <div class="fig"><h4><span>TAP</span><span>①</span></h4>
+        <svg viewBox="0 0 120 62"><g transform="translate(24 16)"><circle class="dim" cx="4" r="3.2"/><circle class="dim" cx="20" r="3.2"/><circle class="dim" cx="36" r="3.2"/><circle class="dim" cx="52" r="3.2"/><circle class="dim" cx="68" r="3.2" stroke-dasharray="2 2"/><circle class="ink a-step" cx="4" r="3.2"/></g>
+          <path d="M40 50h40"/><rect class="or a-tap" x="48" y="34" width="24" height="13" rx="3"/></svg>
+        <p>Tap orange: next sound. After 4 comes clean, then 1.</p></div>
+      <div class="fig"><h4><span>HOLD 0.8 S</span><span>②</span></h4>
+        <svg viewBox="0 0 120 62"><rect x="18" y="12" width="52" height="5" rx="2.5"/><rect class="ink a-fill" x="18" y="12" width="52" height="5" rx="2.5" style="transform-box:fill-box"/>
+          <g transform="translate(84 5)"><rect width="20" height="20" rx="3"/><path class="a-flipa" d="M6 15l4-10 4 10M7.5 11.5h5"/><path class="a-flipb" d="M7 5v10h4a2.6 2.6 0 0 0 0-5.2H7m0 0h3.4a2.4 2.4 0 0 0 0-4.8H7"/></g>
+          <path d="M40 50h40"/><rect class="or a-hold" x="48" y="34" width="24" height="13" rx="3"/></svg>
+        <p>Hold orange: the other four sounds.</p></div>
+      <div class="fig"><h4><span>LIGHT</span><span>③</span></h4>
+        <svg viewBox="0 0 120 62"><g transform="translate(18 14)"><circle class="a-b1" cx="8" cy="8" r="6" fill="#fff"/><path d="M26 4l4 10 4-10" transform="rotate(180 30 9)"/><path d="M27.6 10.6h4.8"/></g>
+          <g transform="translate(18 36)"><circle class="a-b2" cx="8" cy="8" r="6" fill="#fff"/><path d="M27 3v11h4a2.8 2.8 0 0 0 0-5.6H27m0 0h3.5a2.7 2.7 0 0 0 0-5.4H27"/></g>
+          <path class="dim" d="M70 22h30M70 44h12M88 44h12" stroke-width="3"/></svg>
+        <p>It blinks once for bank A, twice for B.</p></div>
+    </div>
+    <div class="row"><button class="track" role="switch" id="bankSw" aria-label="8 presets"><i class="knob"></i></button>
+      <p><b id="bankT">8 PRESETS</b><br><span id="bankD">Two banks of four on the orange button.</span></p></div>
+    </div>
+    <iframe id="ed" title="Sound editor"></iframe>
+  </section>
+
+  <section class="pane" data-pane="usb">
+    <div class="screen" id="uscreen" style="height:356px">
+      <svg width="382" height="356" viewBox="0 0 382 356" class="ln" id="usvg"></svg>
+      <div class="top"><span class="slotn" style="color:var(--orange)">USB</span><span class="name">microphone</span><span class="r"><span id="ustate"></span></span></div>
+      <div id="ubody"></div>
+      <div class="bot"><span id="uhint"></span></div>
+    </div>
+    <div class="fwkeys tray">
+      <button class="kc orange" id="fwInstall"><b>INSTALL</b><span>add USB mic</span></button>
+      <button class="kc" id="fwBackup"><b>BACK UP</b><span>copy the mic's memory</span></button>
+      <button class="kc dark" id="fwRestore"><b>RESTORE</b><span>original firmware</span></button>
+    </div>
+    <p class="blurb" id="ublurb"></p>
+  </section>
+
+  <footer>
+    <button class="track mini" role="switch" id="login" aria-label="Open at login"><i class="knob"></i></button><span class="cap">AT LOGIN</span>
+    <span class="cap" id="hint"></span>
+    <button class="kc rnd" id="pop" title="Open the sound lab in a big window"><svg viewBox="0 0 14 14"><path d="M5.5 2.5h-3v9h9v-3M8 2.5h3.5V6M11.5 2.5L6.5 7.5"/></svg></button>
+    <button class="kc rnd" id="quit" title="Quit FX MIC"><svg viewBox="0 0 14 14"><path d="M7 1.8v5M3.8 4a4.6 4.6 0 1 0 6.4 0"/></svg></button>
+  </footer>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+const send = (cmd, o = {}) => window.webkit && webkit.messageHandlers.fx.postMessage({ cmd, ...o });
+let S = { map: {}, fw: {} }, E = null, mode = (localStorage.fxMode || 'keys').replace('banks', 'sounds'), edit = null, chainSig = '', heldNow = {}, figure = null, hintT = 0;
+
+// ---------- the mic, drawn after TE's own guide illustration (front view), as screen line art ----------
+// Local coordinates: body 108 wide, grille 0-104, lower body 104-204. lid=false shows what is under the lower lid.
+function micSVG(lid = true) {
+  // proportions measured off TE's own EP-2350 guide drawings: 108 wide; grille 92.6 tall, body 77.2 tall; 7.72 between grille holes
+  const G = 92.6, H = 169.8, P = 7.72, f = n => n.toFixed(1);
+  // the handle: widest at the top, tapering to the body; clipped at the body's edge so a squeeze slides it behind the mic
+  let s = '<clipPath id="mhc"><rect x="-40" y="0" width="40" height="140"/></clipPath><g clip-path="url(#mhc)"><g class="p p-handle" style="--c:var(--orange)"><path class="s hd" d="M0,23.3 Q-12,25.4 -21.4,30.2 Q-25.2,32.2 -23.8,35.6 L-4.2,97.6 Q-1.8,104 -1.8,110 V118.4 L0,122 Z"/></g></g>';
+  if (lid) {
+    s += `<rect class="grille" x="0" y="0" width="108" height="${G}" rx="3"/>`;
+    for (let r = 0; r < 12; r++) for (let c = 0; c < 14; c++) {
+      if ((c === 11 || c === 12) && r > 0 && r < 11) continue;   // the two light strips sit here
+      const rim = !r || r === 11 || !c || c === 13;
+      s += `<circle class="dot${rim ? ' rim' : ''}" cx="${f(3.86 + c * P)}" cy="${f(3.86 + r * P)}" r="${rim ? 2.5 : 2.9}"/>`;
+    }
+  }
+  for (const [y, k] of [[12, 'fx'], [50.5, 'sm']]) {
+    s += `<rect class="strip" x="89" y="${y}" width="7.2" height="30.2" rx="3.6"/>`;
+    for (let i = 0; i < 4; i++) s += `<circle class="led ${k}" data-i="${i}" cx="92.6" cy="${f(y + 3.4 + i * P)}" r="2"/>`;
+  }
+  s += '<g class="p p-fx" style="--c:var(--salmon)"><rect class="s btn" x="108" y="19.3" width="7.6" height="15.1" rx="2.5"/></g>';
+  s += '<g class="p p-select" style="--c:#fff"><rect class="s btn" x="108" y="57.9" width="7.6" height="15.1" rx="2.5"/></g>';
+  s += '<g class="p p-play" style="--c:var(--blue)"><rect class="s btn" x="108" y="123.5" width="7.6" height="15.1" rx="2.5"/></g>';
+  if (lid) {
+    s += `<path class="body" d="M0,${G} V${H - 3} a3,3 0 0 0 3,3 H105 a3,3 0 0 0 3,-3 V${G}"/>`;
+    for (const [x, y] of [[7.7, 100.2], [100.3, 100.2], [7.7, 161.9], [100.3, 161.9]]) s += `<circle class="scr" cx="${x}" cy="${y}" r="4.6"/>`;
+    s += '<text class="wm" x="15.7" y="121.7" textLength="26.4" lengthAdjust="spacingAndGlyphs">MIC</text><text class="wmfx" x="45.3" y="115" textLength="10.6" lengthAdjust="spacingAndGlyphs">FX</text>';
+  } else {   // both front covers off, as in TE's battery drawing
+    s += `<rect class="body" x="0" y="0" width="108" height="${H}" rx="3"/>`;
+    for (const [x, y] of [[7.6, 10.6], [99.7, 10.6], [7.6, 161.6], [99.7, 161.6], [51.4, 38.5], [71.7, 38.5], [51.4, 146.5], [71.7, 146.5]]) s += `<circle class="scr" cx="${x}" cy="${y}" r="3.2"/>`;
+    s += '<circle class="scr" cx="61.7" cy="19.9" r="12"/><circle class="scr" cx="61.7" cy="19.9" r="5.5"/>';
+    s += '<rect class="scr" x="42.3" y="50.9" width="19.7" height="84.7" rx="2"/><rect class="scr" x="62" y="50.9" width="19.7" height="84.7" rx="2"/><path class="scr" d="M49.2 66.3h6M52.2 63.3v6M68.8 66.3h6M71.8 63.3v6M52.2 123.4v6M71.8 123.4v6"/>';
+    s += '<circle cx="31.3" cy="146.7" r="9.8" stroke="#ff5a1f"/><path d="M31.3 142.2v9M26.8 146.7h9" stroke="#ff5a1f"/>';
+    s += '<rect class="body" x="83.5" y="143.6" width="17.7" height="6.1" rx="3"/><g class="p p-boot" style="--c:var(--green)"><circle class="s" cx="92.1" cy="130.7" r="2.6"/><circle class="arc pulse" cx="92.1" cy="130.7" r="2.6"/></g>';
+  }
+  // the cable leaves left of centre: five ribs of strain relief, then the coil
+  s += '<g class="cable">' + [0, 1, 2, 3, 4].map(i => `<rect x="23.2" y="${f(H + i * P)}" width="15.4" height="3.9" rx="1"/>` + (i < 4 ? `<path d="M28,${f(H + i * P + 3.9)}v3.8M33.8,${f(H + i * P + 3.9)}v3.8"/>` : '')).join('');
+  s += `<path d="M28.6,${f(H + 34.8)}v8.4M33.2,${f(H + 34.8)}v8.4"/>` + [0, 1, 2, 3].map(i => `<rect x="18" y="${f(H + 43.2 + i * 6.6)}" width="25.8" height="4.8" rx="2.4" transform="rotate(5 30.9 ${f(H + 45.6 + i * 6.6)})"/>`).join('') + '</g>';
+  s += '<g class="p p-shake" style="--c:var(--green)"><path class="arc" d="M-9,116 q-7,18 0,36 M-17,111 q-10,23 0,46 M121,116 q7,18 0,36 M129,111 q10,23 0,46"/></g>';
+  return s;
+}
+const IN = {
+  handle: { c: 'var(--orange)', label: 'HANDLE', kind: 'HOLD', x: 8, y: 58, from: [96, 92], to: [116, 108] },
+  shake:  { c: 'var(--green)',  label: 'SHAKE',  kind: 'TAP',  x: 8, y: 202, from: [96, 232], to: [112, 196] },
+  fx:     { c: 'var(--salmon)', label: 'FX BTN', kind: 'HOLD', x: 286, y: 46, from: [286, 76], to: [267, 76] },
+  select: { c: '#fff',          label: 'SAMPLE BTN', kind: 'HOLD', x: 286, y: 118, from: [286, 148], to: [267, 119] },
+  play:   { c: 'var(--blue)',   label: 'PLAY BTN', kind: 'HOLD', x: 286, y: 190, from: [286, 220], to: [267, 193] },
+};
+function buildKeys() {
+  let s = '<g class="mic" transform="translate(134.5 46) scale(1.12)">' + micSVG() + '</g>';
+  // registration marks and a figure caption: the small print
+  for (const [x, y] of [[116, 42], [268, 42], [116, 310], [268, 310]]) s += `<path stroke="#3b2d4f" d="M${x - 4} ${y}h8M${x} ${y - 4}v8"/>`;
+  s += '<text class="t" x="206" y="290">FIG.1 · FRONT</text><text class="t" x="206" y="300">EP–2350</text>';
+  for (const [k, d] of Object.entries(IN)) s += `<g class="lead" data-k="${k}" style="--c:${d.c}"><path d="M${d.from[0]} ${d.from[1]}L${d.to[0]} ${d.to[1]}"/><circle cx="${d.to[0]}" cy="${d.to[1]}" r="2.6"/></g>`;
+  $('ksvg').innerHTML = s;
+  const cos = $('cos'); let n = 0;
+  for (const [k, d] of Object.entries(IN)) {
+    const b = document.createElement('button');
+    b.className = 'co'; b.dataset.k = k; b.style.cssText = `left:${d.x}px;top:${d.y}px;--c:${d.c}`;
+    b.innerHTML = `<span class="l"><span>${d.label}</span><i>0${++n}</i></span><span class="v"></span><i class="g"></i>`;
+    b.onclick = () => send(S.recording === k ? 'cancel' : 'record', { which: k });
+    b.oncontextmenu = e => { e.preventDefault(); send('clear', { which: k }); };
+    b.onmouseenter = () => hot(k, true); b.onmouseleave = () => hot(k, false);
+    b.onfocus = () => hot(k, true); b.onblur = () => hot(k, false);
+    cos.append(b);
+  }
+  document.querySelectorAll('.segs').forEach(e => e.innerHTML = '<i></i>'.repeat(24));
+}
+const part = k => document.querySelector('#ksvg .p-' + k), co = k => document.querySelector(`.co[data-k=${k}]`), lead = k => document.querySelector(`.lead[data-k=${k}]`);
+function hot(k, on) { part(k).classList.toggle('hot', on); lead(k).classList.toggle('hot', on); }
+
+// the handle follows the real one with a little spring, so it moves like a part and not like a number
+let hTarget = 0, hPos = 0, hVel = 0, raf = 0;
+function spring() {
+  const f = (hTarget - hPos) * 0.22; hVel = (hVel + f) * 0.62; hPos += hVel;
+  document.querySelectorAll('.hd').forEach(e => e.setAttribute('transform', `rotate(${(hPos * 13).toFixed(2)} -1.8 118.4)`));
+  raf = Math.abs(hTarget - hPos) > 0.002 || Math.abs(hVel) > 0.002 ? requestAnimationFrame(spring) : 0;
+}
+
+const seg = (id, n, hi) => [...$(id).children].forEach((e, i) => { const c = i < n ? (i >= hi ? 'on hi' : 'on') : ''; if (e.className !== c) e.className = c; });
+
+// ---------- drawing the state ----------
+// the editor frame holds the sounds as they are being edited (P) and as the mic has them (S.presets)
+const lab = () => { try { const w = $('ed').contentWindow; return w.fxlab && w.fxlab.P ? w.fxlab : null; } catch (e) { return null; } };
+const names = () => ((lab() || {}).S || E || {}).presets?.map(p => p.name || '—') || [];
+const glyph = (L, k) => `<i style="--c:${L.FXC[k] || L.FXC.NONE}"><svg viewBox="0 0 24 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${L.ICON[k] || L.ICON.NONE}</svg></i>`;
+function pick(i) {
+  const L = lab(); if (i != null && !L) return hint('THE SOUNDS ARE STILL LOADING');
+  if (i != null && E && !E.banks && i > 3) return hint('BANK B IS OFF: TURN ON 8 PRESETS');
+  edit = i; if (i != null) L.pick(i); render();
+}
+function render() {
+  const on = !!S.connected, st = S.busy ? 'EDITOR HAS THE MIC' : on ? 'MIC ON USB' : 'NO MIC';
+  $('connTxt').textContent = st; $('connLed').className = 'lamp' + (on ? ' on' : S.busy ? ' on warn' : '');
+  $('ser').textContent = S.serial || '––––––'; $('fwv').textContent = S.version ? S.version + (S.usb ? ' +USB' : '') : '–.–.–';
+  document.querySelectorAll('.mode').forEach(b => b.classList.toggle('on', b.dataset.mode === mode));
+  document.querySelectorAll('.pane').forEach(p => p.classList.toggle('on', p.dataset.pane === mode));
+  // keys
+  $('kscreen').classList.toggle('off', !on);
+  const i = S.bank * 4 + S.pos, nm = names();
+  $('kslot').textContent = !on ? '––' : S.pos < 0 ? 'AB'[S.bank] + '0' : 'AB'[S.bank] + (S.pos + 1);
+  $('kname').textContent = !on ? 'no mic' : S.pos < 0 ? 'clean' : nm[i] || 'preset ' + (S.pos + 1);
+  $('ksam').textContent = on ? S.sam + 1 : '–';
+  $('kptt').textContent = S.ptt ? (S.trusted ? 'ON' : 'BLOCKED') : 'OFF'; $('kptt').className = S.ptt && S.trusted ? '' : 'no';
+  document.querySelectorAll('.led').forEach(l => l.classList.toggle('on', on && +l.dataset.i === (l.classList.contains('fx') ? S.pos : S.sam)));
+  for (const k in IN) {
+    const b = co(k), v = b.querySelector('.v'), t = S.map[k] || '', rec = S.recording === k;
+    b.classList.toggle('rec', rec);
+    v.textContent = rec ? 'PRESS A KEY' : t || '—';
+    v.className = 'v' + (rec ? '' : !t ? ' none' : t.length > 9 ? ' s' : t.length > 6 ? ' m' : '');
+    b.title = t ? `${IN[k].label}: ${IN[k].kind === 'TAP' ? 'taps' : 'holds'} ${t}. Click to change, right-click for none.` : `${IN[k].label}: no key. Click, then press one.`;
+  }
+  const kh = $('khint');
+  if (S.recording) kh.textContent = 'PRESS A KEY OR COMBO · ⌫ NONE · ESC CANCEL';
+  else if (!on) kh.textContent = S.busy ? 'THE SOUND LAB IS TALKING TO THE MIC…' : 'PLUG IN USB-C AND SQUEEZE THE HANDLE';
+  else if (S.ptt && !S.trusted) kh.innerHTML = '<button id="ax">△ ALLOW ACCESSIBILITY SO IT CAN TYPE →</button>';
+  else if (S.speaker && !S.micAllowed) kh.innerHTML = '<button id="mp">△ ALLOW THE MICROPHONE FOR SPEAKER →</button>';
+  else if (S.speaker && !S.input) kh.textContent = 'SPEAKER NEEDS THE USB MIC FIRMWARE → USB MIC';
+  else kh.textContent = 'CLICK A BOX, THEN PRESS A KEY';
+  if ($('ax')) $('ax').onclick = () => send('ax'); if ($('mp')) $('mp').onclick = () => send('micperm');
+  for (const k of ['ptt', 'speaker', 'sfx']) { document.querySelector(`.track[data-key=${k}]`).setAttribute('aria-checked', !!S[k]); $('l-' + k).className = 'lamp' + (S[k] ? ' on' : ''); }
+  if (S.speaker && !S.speakerOn) $('l-speaker').className = 'lamp on warn';
+  $('login').setAttribute('aria-checked', !!S.login);
+  renderBanks(); renderUSB();
+}
+
+function renderBanks() {
+  const L = lab(), snd = L ? L.P : E && E.presets || [], on = !E || E.banks, c = $('cells'), live = S.connected && S.pos >= 0 ? S.bank * 4 + S.pos : -1;
+  if (edit != null && (!L || !snd[edit] || (!on && edit > 3))) edit = null;
+  $('psnd').classList.toggle('edit', edit != null);
+  c.className = 'cells tray' + (on ? '' : ' four');
+  c.replaceChildren(...Array.from({ length: 8 }, (_, i) => {
+    const b = document.createElement('button');
+    b.className = 'kc cell' + (i === edit ? ' on' : '') + (i === live ? ' live' : '');
+    b.innerHTML = '<b>' + 'AB'[i >> 2] + (i % 4 + 1) + '</b><i class="gl"></i>'; const n = document.createElement('span'); n.textContent = snd[i] && snd[i].name || ''; b.prepend(n);
+    if (L && snd[i]) b.lastChild.innerHTML = snd[i].list.map(r => glyph(L, r.effect)).join('');
+    b.title = i === edit ? 'Back to the two banks' : 'Edit this sound'; b.onclick = () => pick(i === edit ? null : i);
+    return b;
+  }));
+  if (edit != null) {   // the open sound on the screen: name, load, and its effects as glyphs in the order the voice goes through them
+    const p = snd[edit], ld = L.load(p), hv = L.S.heavy, sig = edit + JSON.stringify(p.list.map(r => r.effect));
+    $('sslot').textContent = 'AB'[edit >> 2] + (edit % 4 + 1);
+    if (document.activeElement !== $('sname')) $('sname').value = p.name || '';
+    $('sload').textContent = ld + (ld < 450 ? ' LIGHT' : ld < hv ? ' MEDIUM' : ' HEAVY'); $('sload').className = ld < 450 ? '' : ld < hv ? 'mid' : 'no';
+    if (sig !== chainSig) { chainSig = sig; $('schain').classList.toggle('many', p.list.length > 5);
+      $('schain').innerHTML = '<span>VOICE</span>' + p.list.map((r, k) => `<i class="w"></i><button class="tl" data-k="${k}">${glyph(L, r.effect)}<span></span></button>`).join('') + '<i class="w"></i><span>OUT</span>';
+      $('schain').querySelectorAll('.tl').forEach((t, k) => { const e = p.list[k].effect; t.lastChild.textContent = (L.S.info[e] || [e])[0]; t.title = (L.S.info[e] || [])[1] || ''; }); }
+  }
+  $('bankSw').setAttribute('aria-checked', !!on);
+  $('bankT').textContent = on ? '8 PRESETS · ON' : '8 PRESETS · OFF';
+  $('bankD').textContent = E && !E.disk ? 'The mic\u2019s disk is not on this Mac: these are the default names, and the switch needs the disk.' : on ? 'Two banks of four on the orange button. Press a sound to change it.' : 'The mic has its usual four. Bank B is kept for later. Press a sound to change it.';
+  if (!figure && !$('bscreen').firstChild) $('bscreen').innerHTML = bankArt();
+  driveFigure();
+  document.querySelectorAll('#bscreen [data-i]').forEach(e => e.classList.toggle('live', S.connected && S.pos >= 0 && S.bank * 4 + S.pos === +e.dataset.i));
+}
+// stand-in screen for when the Hairline figure isn't bundled: two trays of four, the live one lit
+function bankArt() {
+  let s = '<svg width="382" height="236" viewBox="0 0 382 236" class="ln"><style>.bk rect{stroke:#3b2d4f}.bk .live rect{stroke:var(--orange);fill:rgba(255,90,31,.22)}</style><g class="bk">';
+  for (let i = 0; i < 8; i++) { const x = 62 + (i % 4) * 68, y = 44 + (i >> 2) * 74; s += `<g data-i="${i}"><rect x="${x}" y="${y}" width="56" height="56" rx="3"/><text class="big" x="${x + 9}" y="${y + 37}" style="--c:${i < 4 ? '#5b7cfa' : '#1edc86'}">${i % 4 + 1}</text></g>`; }
+  return s + '</g><text class="big" x="20" y="82" style="--c:#5b7cfa">A</text><text class="big" x="20" y="156" style="--c:#1edc86">B</text></svg>';
+}
+
+const FWTXT = { install: 'INSTALLING THE USB MICROPHONE', restore: 'PUTTING THE ORIGINAL FIRMWARE BACK', backup: 'COPYING THE MIC\'S MEMORY' };
+function renderUSB() {
+  const f = S.fw || {}, job = f.job, on = !!S.connected, v109 = S.version === '1.0.9';
+  $('ustate').innerHTML = !S.version ? 'NO MIC' : S.usb ? '<b>INSTALLED</b>' : '<b class="no">NOT INSTALLED</b>';
+  const svg = $('usvg'), lidOff = job === 'install' || job === 'restore';
+  if (svg.dataset.lid !== String(lidOff)) { svg.dataset.lid = lidOff; svg.innerHTML = '<g class="mic" transform="translate(40 58) scale(.86)">' + micSVG(!lidOff) + '</g>'; hTarget += 1e-6; if (!raf) spring(); }
+  const body = $('ubody');
+  if (!job) {
+    body.innerHTML = `<div class="fields">
+      <div><small>FIRMWARE</small><b class="${S.version ? '' : 'dimt'}">${S.version || '—'}</b></div>
+      <div><small>USB MICROPHONE</small><b class="s ${S.usb ? 'ok' : S.version ? 'no' : 'dimt'}">${!S.version ? '—' : S.usb ? 'INSTALLED' : 'NOT INSTALLED'}</b></div>
+      <div><small>THIS MAC HEARS</small><b class="s ${S.input ? 'ok' : 'dimt'}">${S.input ? 'EP_2350 ✓' : '—'}</b></div>
+      <div><small>ORIGINAL KEPT</small><b class="s ${S.original ? 'ok' : 'no'}">${S.original ? 'ON THIS MAC ✓' : 'MISSING'}</b></div></div>
+      <div class="carry"><small>THE USB-C CABLE CARRIES</small><div><span class="${on ? 'on' : ''}"><i></i>KEYS</span><span class="${E && E.disk ? 'on' : ''}"><i></i>SOUNDS</span><span class="${S.input ? 'on' : ''}"><i></i>VOICE</span></div></div>
+      <p class="note">${S.lastBackup ? 'LAST COPY · ' + S.lastBackup.replace(/^backup-|\.bin$/g, '').toUpperCase() : 'NO COPY MADE WITH THIS APP YET'}<br>FOR TE FIRMWARE 1.0.9 ONLY · PRESETS AND SAMPLES STAY</p>`;
+    $('uhint').textContent = S.usb ? 'THE MIC IS A USB MICROPHONE. PUSH THE HANDLE TO TALK.' : on ? 'OVER USB-C THE MAC CAN\'T HEAR THIS MIC YET.' : 'PLUG IN USB-C AND SQUEEZE THE HANDLE';
+  } else if (job === 'backup') {
+    body.innerHTML = `<p class="fwmsg">${f.stage === 'read' ? 'Reading… keep the cable in. About 30 seconds.' : esc(f.msg)}</p><div class="prog"><i style="width:${f.stage === 'read' ? Math.round(f.progress * 100) : f.stage === 'done' ? 100 : 0}%"></i></div>`;
+    $('uhint').textContent = FWTXT.backup + (f.stage === 'read' ? ' · ' + Math.round(f.progress * 100) + '%' : f.stage === 'done' ? ' · DONE' : ' · STOPPED');
+  } else {
+    const g = f.stage === 'guide', past = !g, hold = S.handleNow >= 12;
+    const st = [[on || past, 'Take the lower lid off. Leave USB-C plugged in.'], [past || hold, 'Squeeze the handle and <b>keep it squeezed</b> until this says done.'], [past, 'Double-click the small button above the USB-C port (it blinks green here).']];
+    const now = st.findIndex(x => !x[0]);
+    body.innerHTML = '<div class="steps">' + st.map((x, i) => `<div class="step ${x[0] ? 'ok' : i === now ? 'now' : ''}"><i>${x[0] ? '✓' : i + 1}</i><span>${x[1]}</span></div>`).join('') + '</div>' +
+      (g ? '' : `<p class="fwmsg">${f.stage === 'copy' ? 'Copying the firmware… keep holding.' : f.stage === 'reboot' ? 'The mic is restarting… keep holding.' : esc(f.msg)}</p>`);
+    $('uhint').textContent = FWTXT[job] + ' · ' + ({ guide: 'WAITING FOR THE MIC\'S UPDATE DISK', copy: 'COPYING', reboot: 'RESTARTING', done: 'DONE', fail: 'STOPPED' })[f.stage];
+  }
+  document.querySelectorAll('#usvg .p-handle').forEach(e => e.classList.toggle('hot', lidOff && f.stage !== 'done'));
+  const busy = job && (f.stage === 'copy' || f.stage === 'read' || f.stage === 'reboot'), wait = job && !busy;
+  const I = $('fwInstall'), B = $('fwBackup'), R = $('fwRestore');
+  if (wait) { I.hidden = R.hidden = true; B.disabled = false; B.innerHTML = `<b>${f.stage === 'guide' ? 'CANCEL' : 'CLOSE'}</b><span>${f.stage === 'guide' ? 'nothing was changed' : job === 'backup' && f.stage === 'done' ? 'click to show the file' : 'back to the overview'}</span>`; B.style.gridColumn = '1/4'; }
+  else {
+    I.hidden = R.hidden = false; B.style.gridColumn = ''; B.innerHTML = '<b>BACK UP</b><span>copy the mic\'s memory</span>';
+    I.disabled = busy || !on || !v109 || S.usb; I.innerHTML = S.usb ? '<b>INSTALLED</b><span>nothing to do</span>' : '<b>INSTALL</b><span>add USB mic</span>';
+    B.disabled = busy || !on; R.disabled = busy || !on || !v109 || !S.usb || !S.original;
+  }
+  $('ublurb').innerHTML = S.version && !v109 ? `<b>This mic has firmware ${esc(S.version)}.</b> The USB microphone is made for 1.0.9 only, so install is off.`
+    : '<b>USB microphone:</b> a small addition to TE\'s own firmware so the Mac hears the mic over the USB-C cable, with no audio adapter. TE\'s original is kept on this Mac; <b>RESTORE</b> puts it back.';
+}
+const esc = t => String(t || '').replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[c]);
+
+function hint(t, ms = 7000) { $('hint').textContent = t; clearTimeout(hintT); if (ms) hintT = setTimeout(() => $('hint').textContent = '', ms); }
+async function loadEditor() {
+  try { E = await (await fetch('/api/state')).json(); } catch (e) { E = null; }
+  if (!figure && E) try {   // the Hairline drawing: its page shows a plate at (17,25); the frame is placed so only the plate shows
+    if ((await fetch('/figure')).ok) {
+      figure = document.createElement('iframe'); figure.title = 'Two banks of four keys'; figure.scrolling = 'no';
+      figure.style.cssText = 'position:absolute;left:31px;top:-18px;width:320px;height:256px;border:0;background:#08090a;transform:scale(.9);transform-origin:50% 0';
+      figure.onload = () => { figure.ok = true; driveFigure(); };
+      figure.src = '/figure?theme=dark'; $('bscreen').replaceChildren(figure);
+    }
+  } catch (e) {}
+  render();
+}
+// the drawing's own number: 1-4 = A1-A4, 5 = A clean, 6-9 = B1-B4, 10 = B clean
+function driveFigure() { try { if (figure && figure.ok && S.connected) figure.contentWindow.hairline.figure.set(S.bank * 5 + (S.pos < 0 ? 5 : S.pos + 1)); } catch (e) {} }
+function setMode(m) { mode = localStorage.fxMode = m; loadEditor(); render(); }
+window.fxEdited = () => render();   // the editor frame calls this when a sound's name or effects change
+
+// ---------- wiring ----------
+buildKeys();
+$('modes').onclick = e => { const b = e.target.closest('.mode'); if (b) setMode(b.dataset.mode); };
+document.querySelectorAll('.track[data-key]').forEach(t => t.onclick = () => send('set', { key: t.dataset.key, value: t.getAttribute('aria-checked') !== 'true' }));
+$('wispr').onclick = () => { send('wispr'); hint('KEYS BACK TO THE WISPR DEFAULTS'); };
+$('login').onclick = () => send('login', { value: $('login').getAttribute('aria-checked') !== 'true' });
+$('pop').onclick = () => send('pop'); $('quit').onclick = () => send('quit');
+$('fwInstall').onclick = () => send('fw', { job: 'install' }); $('fwRestore').onclick = () => send('fw', { job: 'restore' });
+$('fwBackup').onclick = () => { const f = S.fw || {}; if (!f.job) return send('fw', { job: 'backup' }); if (f.job === 'backup' && f.stage === 'done') send('reveal'); send('fwclose'); };
+$('ed').src = '/?app';
+$('sdone').onclick = () => pick(null);
+$('sname').oninput = e => { const L = lab(); if (L) L.rename(e.target.value); };
+$('schain').onclick = e => { const t = e.target.closest('.tl'), L = lab(); if (t && L) L.focus(+t.dataset.k); };
+$('bankSw').onclick = async () => {
+  const sw = $('bankSw'), on = sw.getAttribute('aria-checked') !== 'true';
+  sw.classList.add('busy'); sw.setAttribute('aria-checked', on); hint('TELLING THE MIC…', 0);
+  try {
+    const r = await fetch('/api/banks', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ on }) }), j = await r.json();
+    hint(r.ok ? (on ? '8 PRESETS ON' : 'BACK TO 4 PRESETS') : (j.error || 'that did not work').toUpperCase(), 9000);
+  } catch (e) { hint('THE SOUND LAB IS NOT ANSWERING'); }
+  sw.classList.remove('busy'); if (lab()) lab().refresh(); loadEditor();
+};
+
+window.fx = {
+  state(s) { const h = S.handleNow; S = s; S.handleNow = h; render(); },
+  live(h, q, level) {
+    hTarget = h / 24; if (!raf) spring();
+    const was = S.handleNow >= 12; S.handleNow = h; if ((h >= 12) !== was && S.fw && S.fw.stage === 'guide') renderUSB();
+    co('handle').querySelector('.g').style.width = Math.round(h / 24 * 95) + 'px';
+    co('shake').querySelector('.g').style.width = Math.round(q / 12 * 95) + 'px';
+    const n = level < 0 ? 0 : Math.max(0, Math.min(24, Math.round((20 * Math.log10(level + 1e-5) + 54) / 54 * 24)));   // -54 dB .. full scale
+    seg('gSq', h, 99); seg('gLv', n, 20);
+    $('gSqT').textContent = Math.round(h / 24 * 100) + '%'; $('gLvT').textContent = level < 0 ? 'SPEAKER OFF' : n ? Math.round(20 * Math.log10(level + 1e-5)) + ' dB' : 'QUIET';
+  },
+  held(k, on) {
+    if (k === null) { for (const x in IN) { part(x).classList.remove('live'); co(x).classList.remove('live'); } return; }
+    part(k).classList.toggle('live', !!on); co(k).classList.toggle('live', !!on && !!S.map[k]);
+    if (k === 'shake' && on) setTimeout(() => fx.held('shake', 0), 260);
+  },
+  open(x) { const d = $('dev'); d.style.setProperty('--ox', (x - 12) + 'px'); d.classList.remove('open'); void d.offsetWidth; d.classList.add('open'); loadEditor(); },
+  closed() { $('dev').classList.remove('open'); },
+};
+render();
+send('size', { h: $('dev').offsetHeight + 36 });
+send('ready');
+if (!window.webkit) { $('dev').classList.add('open'); loadEditor(); }   // plain browser: for looking at the layout
+</script></body></html>
